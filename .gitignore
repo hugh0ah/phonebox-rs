@@ -1,0 +1,23 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local test state (never publish keys, certs or paired phones)
+*.pfx
+*.pem
+lan-cert.*
+lan-key.*
+lan-fp.*
+config.json
+config.json.bak
+config.json.tmp
+usb-handoff.json
+phonebox-test/
+phonebox-rs-test*/
+.env
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini

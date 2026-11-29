@@ -1,0 +1,14 @@
+[Unit]
+Description=PhoneBox agent (Rust) - desk panel for an Android phone
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/phonebox-agent
+Restart=on-failure
+RestartSec=5
+Environment="RUST_LOG=info"
+
+[Install]
+WantedBy=default.target

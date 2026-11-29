@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PhoneBox Agent
+Comment=Open the PhoneBox settings panel
+Exec=xdg-open http://127.0.0.1:8765
+Icon=phonebox
+Categories=Utility;
+Terminal=false
+NoDisplay=false

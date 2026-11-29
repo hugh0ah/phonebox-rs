@@ -1,0 +1,33 @@
+# Maintainer: PhoneBox Rust port
+# Local package: run `makepkg -si` from this directory with the workspace at ../../
+pkgname=phonebox-agent-rs
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="PhoneBox desk-panel agent rewritten in Rust (USB + Wi-Fi, low resource usage)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/ersinkoc/phonebox"
+license=('MIT')
+depends=('android-tools' 'libpulse' 'playerctl' 'xdotool' 'ca-certificates')
+optdepends=(
+  'ydotool: keyboard/mouse control on Wayland'
+  'wtype: keyboard input on Wayland'
+  'tailscale: remote phone connection'
+)
+makedepends=('rust' 'cargo')
+source=("$startdir/../..")
+options=('!strip')
+
+build() {
+  cd "$srcdir/phonebox-rs"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$srcdir/phonebox-rs"
+  install -Dm755 target/release/phonebox-agent "$pkgdir/usr/bin/phonebox-agent"
+  install -Dm644 packaging/cachyos/phonebox-agent.service \
+    "$pkgdir/usr/lib/systemd/user/phonebox-agent.service"
+  install -Dm644 packaging/cachyos/phonebox-agent.desktop \
+    "$pkgdir/usr/share/applications/phonebox-agent.desktop"
+  install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
