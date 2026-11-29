@@ -1,12 +1,9 @@
 //! Cross-platform hardware, audio, media and Control Deck actions.
 //!
-//! Windows uses native/PowerShell interfaces, Linux uses /proc, sysfs,
-//! wpctl/pactl, playerctl and xdotool/wtype. All functions are safe to call
-//! from an async runtime: blocking probing is kept short and subprocesses are
-//! spawned through tokio.
+//! The JSON shape mirrors `SystemMonitor.PcSnapshot` / `GpuInfo` from the
+//! original agent, so the Android panel and settings preview need no changes.
 
-use serde_json::json;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone, Debug, Default)]
 pub struct DiskInfo {
@@ -16,38 +13,95 @@ pub struct DiskInfo {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct GpuInfo {
+    pub name: String,
+    pub util: Option<f64>,
+    pub temp: Option<f64>,
+    pub power: Option<f64>,
+    pub power_limit: Option<f64>,
+    pub vram_used: Option<f64>,
+    pub vram_total: Option<f64>,
+    pub fan: Option<f64>,
+    pub clock: Option<f64>,
+    pub vendor: Option<String>,
+    pub source: Option<String>,
+    pub integrated: bool,
+    pub hot_spot: Option<f64>,
+    pub mem_temp: Option<f64>,
+    pub mem_clock: Option<f64>,
+    pub shared_used: Option<f64>,
+    pub shared_total: Option<f64>,
+    pub power_pct: Option<f64>,
+    pub fan_rpm: Option<f64>,
+    pub temp_max: Option<f64>,
+    pub driver: Option<String>,
+}
+
+impl GpuInfo {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "util": self.util,
+            "temp": self.temp,
+            "power": self.power,
+            "powerLimit": self.power_limit,
+            "vramUsed": self.vram_used,
+            "vramTotal": self.vram_total,
+            "fan": self.fan,
+            "clock": self.clock,
+            "vendor": self.vendor,
+            "source": self.source,
+            "integrated": self.integrated,
+            "hotSpot": self.hot_spot,
+            "memTemp": self.mem_temp,
+            "memClock": self.mem_clock,
+            "sharedUsed": self.shared_used,
+            "sharedTotal": self.shared_total,
+            "powerPct": self.power_pct,
+            "fanRpm": self.fan_rpm,
+            "tempMax": self.temp_max,
+            "driver": self.driver,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SystemSnapshot {
     pub cpu: f64,
+    pub cpu_temp: Option<f64>,
+    pub cpu_power: Option<f64>,
     pub cpu_name: String,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
-    pub gpu_name: String,
-    pub gpu_util: f64,
+    pub gpu: Option<GpuInfo>,
+    pub gpus: Vec<GpuInfo>,
+    pub net_down_bps: f64,
+    pub net_up_bps: f64,
     pub disks: Vec<DiskInfo>,
-    pub net_down_bps: u64,
-    pub net_up_bps: u64,
-    pub uptime_sec: u64,
+    pub uptime_sec: i64,
+    pub seq: i64,
+    pub run_id: Option<String>,
 }
 
 impl SystemSnapshot {
     pub fn to_json(&self) -> Value {
         json!({
             "cpu": self.cpu,
+            "cpuTemp": self.cpu_temp,
             "cpuName": self.cpu_name,
             "ramUsedGb": self.ram_used_gb,
             "ramTotalGb": self.ram_total_gb,
-            "gpu": if self.gpu_name.is_empty() { Value::Null } else {
-                json!({ "name": self.gpu_name, "util": self.gpu_util })
-            },
-            "gpus": if self.gpu_name.is_empty() { json!([]) } else {
-                json!([{ "name": self.gpu_name, "util": self.gpu_util }])
-            },
+            "gpu": self.gpu.as_ref().map(GpuInfo::to_json),
+            "netDownBps": self.net_down_bps,
+            "netUpBps": self.net_up_bps,
             "disks": self.disks.iter().map(|d| json!({
                 "name": d.name, "usedGb": d.used_gb, "totalGb": d.total_gb
             })).collect::<Vec<_>>(),
-            "netDownBps": self.net_down_bps,
-            "netUpBps": self.net_up_bps,
             "uptimeSec": self.uptime_sec,
+            "gpus": self.gpus.iter().map(GpuInfo::to_json).collect::<Vec<_>>(),
+            "cpuPower": self.cpu_power,
+            "seq": self.seq,
+            "runId": self.run_id,
         })
     }
 }
@@ -99,12 +153,7 @@ impl MediaState {
 }
 
 #[derive(Clone, Debug)]
-pub enum MediaAction {
-    PlayPause,
-    Next,
-    Prev,
-    Stop,
-}
+pub enum MediaAction { PlayPause, Next, Prev, Stop }
 
 #[derive(Clone, Debug)]
 pub enum DeckAction {
@@ -141,7 +190,41 @@ pub async fn run_deck_action(action: DeckAction) -> bool { imp::run_deck_action(
 pub async fn run_command(program: &str, args: &[&str]) -> String {
     use tokio::process::Command;
     match Command::new(program).args(args).output().await {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
         Err(_) => String::new(),
     }
+}
+
+/// Shared nvidia-smi parser for both platforms.
+pub fn parse_nvidia_line(line: &str) -> Option<GpuInfo> {
+    let p: Vec<&str> = line.split(',').map(str::trim).collect();
+    if p.len() < 12 { return None; }
+    let f = |i: usize| p.get(i).and_then(|v| v.parse::<f64>().ok());
+    // index,name,util,temp,power.draw,power.limit,memory.used,memory.total,
+    // fan.speed,clocks.graphics,clocks.memory,driver_version
+    let power = f(4);
+    let power_limit = f(5);
+    Some(GpuInfo {
+        name: p[1].to_string(),
+        util: f(2),
+        temp: f(3),
+        power,
+        power_limit,
+        vram_used: f(6).map(|mb| mb / 1024.0),
+        vram_total: f(7).map(|mb| mb / 1024.0),
+        fan: f(8),
+        clock: f(9),
+        vendor: Some("nvidia".into()),
+        source: Some("nvidia-smi+windows".into()),
+        integrated: false,
+        hot_spot: None,
+        mem_temp: None,
+        mem_clock: f(10),
+        shared_used: None,
+        shared_total: None,
+        power_pct: power.zip(power_limit).map(|(w, l)| if l > 0.0 { w * 100.0 / l } else { 0.0 }),
+        fan_rpm: None,
+        temp_max: None,
+        driver: p.get(11).map(|s| s.to_string()),
+    })
 }

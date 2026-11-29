@@ -72,6 +72,33 @@ fn emoji_and_unicode_survive_without_bom() {
 }
 
 #[test]
+fn saving_partial_settings_never_drops_backup_structure() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let backup_path = r"C:\Users\alvarezherrera\Documents\proyecto\phonebox-config-backup-20261129-235056\config.json";
+    let text = std::fs::read_to_string(backup_path).unwrap();
+    let backup: Value = serde_json::from_str(&text).unwrap();
+    let (store, _) = isolated_store("merge");
+    store.put(backup.clone(), None).unwrap();
+
+    // A settings page (or script) saves only one nested setting.
+    let mut partial = json!({});
+    partial["opencode"]["sessions"] = json!(true);
+    partial["controls"]["plexPlayerUrl"] = json!("http://127.0.0.1:32501");
+    store.put(partial, None).unwrap();
+
+    let after = store.get();
+    assert_eq!(after["controls"]["plexPlayerUrl"], "http://127.0.0.1:32501", "explicit change must apply");
+    assert_eq!(after["controls"]["allowListening"], backup["controls"]["allowListening"], "nested unknown field kept");
+    assert_eq!(after["controls"]["allowPower"], backup["controls"]["allowPower"]);
+    assert_eq!(after["controls"]["actions"], backup["controls"]["actions"]);
+    assert_eq!(after["controls"]["profiles"], backup["controls"]["profiles"]);
+    assert_eq!(after["pages"], backup["pages"], "pages/layout preserved");
+    assert_eq!(after["shortcuts"], backup["shortcuts"], "buttons preserved");
+    assert_eq!(after["display"], backup["display"]);
+    assert_eq!(after["rules"], backup["rules"]);
+}
+
+#[test]
 fn comments_trailing_commas_and_urls_are_parsed() {
     let jsonc = r#"{
       // a comment

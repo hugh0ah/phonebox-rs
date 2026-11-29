@@ -14,6 +14,25 @@ pub struct Conflict;
 
 pub const CONFLICT_MESSAGE: &str = "The settings were changed in another tab or window after this one loaded them. Reload the page to see them; the changes made here were not saved.";
 
+/// Deep-merge `incoming` into `base`.
+///
+/// Objects merge key by key (unknown nested fields are never dropped), arrays
+/// and scalars are replaced so that deleting a page or shortcut still works.
+pub fn merge(base: &mut Value, incoming: &Value) {
+    match (base, incoming) {
+        (Value::Object(b), Value::Object(i)) => {
+            for (key, value) in i {
+                if let Some(existing) = b.get_mut(key) {
+                    merge(existing, value);
+                } else {
+                    b.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        (slot, value) => *slot = value.clone(),
+    }
+}
+
 /// Accept the same JSONC syntax as the original agent: `//` comments and
 /// trailing commas are skipped. Strings are left untouched (URLs may contain //).
 pub fn strip_jsonc(input: &str) -> String {
@@ -189,7 +208,9 @@ impl ConfigStore {
                 if e != v { return Err(Conflict); }
             }
         }
-        let bytes = serde_json::to_vec_pretty(&value).map_err(|_| Conflict)?;
+        let mut merged = self.value.lock().unwrap().clone();
+        merge(&mut merged, &value);
+        let bytes = serde_json::to_vec_pretty(&merged).map_err(|_| Conflict)?;
         let tmp = self.path.with_extension("tmp");
         fs::write(&tmp, &bytes).map_err(|_| Conflict)?;
         set_owner_only(&tmp);
@@ -201,7 +222,7 @@ impl ConfigStore {
         // Always move the version forward, even for writes within one clock tick.
         let next = current.parse::<u128>().unwrap_or(0).saturating_add(1);
         let version = std::cmp::max(file_stamp(&self.path).parse::<u128>().unwrap_or(0), next).to_string();
-        *self.value.lock().unwrap() = value;
+        *self.value.lock().unwrap() = merged;
         *self.version.lock().unwrap() = version.clone();
         tracing::info!("settings saved");
         Ok(version)

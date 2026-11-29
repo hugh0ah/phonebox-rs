@@ -13,42 +13,56 @@ async fn ps(script: &str) -> String {
 }
 
 fn as_f64(v: Option<&Value>) -> f64 { v.and_then(Value::as_f64).unwrap_or(0.0) }
+fn opt_f64(v: Option<&Value>) -> Option<f64> { v.and_then(Value::as_f64) }
 
 pub(super) async fn system_snapshot() -> SystemSnapshot {
     let script = r#"
-$c = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+$cpu = @(Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction SilentlyContinue | ForEach-Object { $_.CounterSamples } | ForEach-Object { $_.CookedValue })
+if ($cpu.Count -eq 0) { $cpu = @((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average) }
 $o = Get-CimInstance Win32_OperatingSystem
+$rx = @(Get-Counter '\Network Interface(*)\Bytes Received/sec' -ErrorAction SilentlyContinue | ForEach-Object { $_.CounterSamples } | ForEach-Object { $_.CookedValue } | Measure-Object -Sum).Sum
+$tx = @(Get-Counter '\Network Interface(*)\Bytes Sent/sec' -ErrorAction SilentlyContinue | ForEach-Object { $_.CounterSamples } | ForEach-Object { $_.CookedValue } | Measure-Object -Sum).Sum
+$temp = $null
+try { $temp = [double](@(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | Select-Object -First 1)[0].CurrentTemperature)/10.0 - 273.15 } catch {}
 $d = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
-  [pscustomobject]@{ name=$_.DeviceID; total=[double]$_.Size; used=[double]($_.Size - $_.FreeSpace) }
+  [pscustomobject]@{ name=$_.DeviceID; totalGb=[math]::Round([double]$_.Size/1GB,2); usedGb=[math]::Round([double]($_.Size - $_.FreeSpace)/1GB,2) }
 })
 [pscustomobject]@{
-  cpu=[double]$c
+  cpu=[double]$cpu[0]
+  cpuTemp=$temp
   cpuName=(Get-CimInstance Win32_Processor).Name
   ramTotalGb=[math]::Round($o.TotalVisibleMemorySize/1MB,2)
   ramUsedGb=[math]::Round(($o.TotalVisibleMemorySize-$o.FreePhysicalMemory)/1MB,2)
+  netDownBps=[double]$rx
+  netUpBps=[double]$tx
+  uptimeSec=[long]((Get-Date)-$o.LastBootUpTime).TotalSeconds
   disks=$d
 } | ConvertTo-Json -Compress -Depth 5
 "#;
     let mut s = SystemSnapshot::default();
     if let Ok(j) = serde_json::from_str::<Value>(&ps(script).await) {
         s.cpu = as_f64(j.get("cpu"));
+        s.cpu_temp = opt_f64(j.get("cpuTemp"));
         s.cpu_name = j.get("cpuName").and_then(Value::as_str).unwrap_or("").to_string();
         s.ram_total_gb = as_f64(j.get("ramTotalGb"));
         s.ram_used_gb = as_f64(j.get("ramUsedGb"));
+        s.net_down_bps = as_f64(j.get("netDownBps"));
+        s.net_up_bps = as_f64(j.get("netUpBps"));
+        s.uptime_sec = j.get("uptimeSec").and_then(Value::as_i64).unwrap_or(0);
         if let Some(disks) = j.get("disks").and_then(Value::as_array) {
             for d in disks {
                 s.disks.push(DiskInfo {
                     name: d.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                    total_gb: as_f64(d.get("total")) / 1e9,
-                    used_gb: as_f64(d.get("used")) / 1e9,
+                    total_gb: as_f64(d.get("totalGb")),
+                    used_gb: as_f64(d.get("usedGb")),
                 });
             }
         }
     }
-    let gpu = super::run_command("nvidia-smi", &["--query-gpu=name,utilization.gpu", "--format=csv,noheader,nounits"]).await;
-    let parts: Vec<&str> = gpu.split(',').map(str::trim).collect();
-    s.gpu_name = parts.first().unwrap_or(&"").to_string();
-    s.gpu_util = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let query = "index,name,utilization.gpu,temperature.gpu,power.draw,power.limit,memory.used,memory.total,fan.speed,clocks.current.graphics,clocks.current.memory,driver_version";
+    let gpu = super::run_command("nvidia-smi", &["--query-gpu", query, "--format=csv,noheader,nounits"]).await;
+    s.gpus = gpu.lines().filter_map(super::parse_nvidia_line).collect();
+    s.gpu = s.gpus.first().cloned();
     s
 }
 

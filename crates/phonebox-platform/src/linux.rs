@@ -16,8 +16,36 @@ async fn cmd(program: &str, args: &[&str]) -> String {
     }
 }
 
+fn net_bytes() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for line in text.lines().skip(2) {
+        let mut p = line.split_whitespace();
+        if let Some(name) = p.next() {
+            if name.starts_with("lo:") { continue; }
+            let r = p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let t = p.nth(7).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            rx += r; tx += t;
+        }
+    }
+    (rx, tx)
+}
+
+fn cpu_temp() -> Option<f64> {
+    for entry in std::fs::read_dir("/sys/class/thermal").ok()? {
+        let Ok(e) = entry else { continue };
+        if e.file_name().to_string_lossy().starts_with("thermal_zone") {
+            if let Ok(t) = std::fs::read_to_string(e.path().join("temp")) {
+                if let Ok(v) = t.trim().parse::<f64>() { return Some(v / 1000.0); }
+            }
+        }
+    }
+    None
+}
+
 pub(super) async fn system_snapshot() -> SystemSnapshot {
     let mut s = SystemSnapshot::default();
+    let (rx0, tx0) = net_bytes();
     let a = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let cpu_a = a.lines().next().and_then(|l| {
         let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
@@ -44,26 +72,18 @@ pub(super) async fn system_snapshot() -> SystemSnapshot {
     s.ram_used_gb = total.saturating_sub(avail) as f64 / 1048576.0;
     s.uptime_sec = std::fs::read_to_string("/proc/uptime").ok()
         .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-        .unwrap_or(0.0) as u64;
+        .unwrap_or(0.0) as i64;
+    s.cpu_temp = cpu_temp();
 
-    let net = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
-    for line in net.lines().skip(2) {
-        let mut p = line.split_whitespace();
-        if let Some(name) = p.next() {
-            if name.starts_with("lo:") { continue; }
-            let rx = p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let tx = p.nth(7).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            s.net_down_bps = s.net_down_bps.saturating_add(rx);
-            s.net_up_bps = s.net_up_bps.saturating_add(tx);
-        }
-    }
+    let (rx1, tx1) = net_bytes();
+    let elapsed = 0.12f64; // the CPU sampling sleep above
+    s.net_down_bps = rx1.saturating_sub(rx0) as f64 / elapsed;
+    s.net_up_bps = tx1.saturating_sub(tx0) as f64 / elapsed;
 
-    let gpu = cmd("nvidia-smi", &["--query-gpu=name,utilization.gpu", "--format=csv,noheader,nounits"]).await;
-    if !gpu.is_empty() {
-        let parts: Vec<&str> = gpu.split(',').map(str::trim).collect();
-        s.gpu_name = parts.first().unwrap_or(&"").to_string();
-        s.gpu_util = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    }
+    let query = "index,name,utilization.gpu,temperature.gpu,power.draw,power.limit,memory.used,memory.total,fan.speed,clocks.current.graphics,clocks.current.memory,driver_version";
+    let gpu = cmd("nvidia-smi", &["--query-gpu", query, "--format=csv,noheader,nounits"]).await;
+    s.gpus = gpu.lines().filter_map(super::parse_nvidia_line).collect();
+    s.gpu = s.gpus.first().cloned();
 
     let df = cmd("df", &["-B1", "--output=size,used,target", "/"]).await;
     let lines: Vec<&str> = df.lines().collect();

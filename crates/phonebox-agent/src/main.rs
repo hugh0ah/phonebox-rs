@@ -43,6 +43,7 @@ struct AppState {
     usb_key: Arc<Mutex<Option<String>>>,
     devices: Arc<Mutex<Vec<Device>>>,
     pairing: Arc<Pairing>,
+    pc_cache: Arc<Mutex<Value>>,
     adb_path: Option<std::path::PathBuf>,
 }
 
@@ -206,39 +207,8 @@ async fn get_phones(State(s): State<AppState>) -> Json<Value> {
     Json(Value::Array(phones))
 }
 
-fn proc_field(path: &str, prefix: &str) -> Option<u64> {
-    let text = std::fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        if line.starts_with(prefix) {
-            return line.split_whitespace().nth(1)?.parse().ok();
-        }
-    }
-    None
-}
-
-fn pc_snapshot() -> Value {
-    let cpu = std::fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|t| {
-            t.split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<f64>().ok())
-        })
-        .unwrap_or(0.0);
-    let total = proc_field("/proc/meminfo", "MemTotal:").unwrap_or(0);
-    let avail = proc_field("/proc/meminfo", "MemAvailable:").unwrap_or(0);
-    let total_gb = total as f64 / 1024.0 / 1024.0;
-    let used_gb = total.saturating_sub(avail) as f64 / 1024.0 / 1024.0;
-    json!({
-        "cpu": cpu,
-        "ramUsedGb": used_gb,
-        "ramTotalGb": total_gb,
-        "gpus": [],
-        "disks": [],
-        "netDownBps": 0,
-        "netUpBps": 0,
-        "uptimeSec": 0,
-    })
+async fn pc_snapshot() -> Value {
+    platform::system_snapshot().await.to_json()
 }
 
 async fn get_state(State(s): State<AppState>) -> Json<Value> {
@@ -252,7 +222,7 @@ async fn get_state(State(s): State<AppState>) -> Json<Value> {
         "pushVersion": now_ms(),
         "evSeq": 0,
         "events": [],
-        "pc": pc_snapshot(),
+        "pc": pc_snapshot().await,
         "media": { "app": "", "title": "", "artist": "", "playing": false, "posMs": 0, "durMs": 0 },
         "audio": { "volume": 0, "muted": false, "canControl": false },
         "ping": { "host": get_str(&cfg, "ping", "host", "1.1.1.1"), "ms": Value::Null, "avgMs": Value::Null, "lossPct": 0 },
@@ -370,11 +340,15 @@ async fn stream(
     impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
 > {
     let cfg = s.config.clone();
+    let cache = s.pc_cache.clone();
     let stream =
         tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(1)))
             .map(move |_| {
-                let body =
-                    json!({ "ts": now_ms(), "cfgVersion": cfg.version(), "pc": pc_snapshot() });
+                let body = json!({
+                    "ts": now_ms(),
+                    "cfgVersion": cfg.version(),
+                    "pc": cache.lock().unwrap().clone()
+                });
                 Ok(axum::response::sse::Event::default()
                     .event("state")
                     .json_data(body)
@@ -572,9 +546,29 @@ fn api_routes() -> Router<AppState> {
         .route("/controls/levels", get(ok))
 }
 
+async fn json_charset(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let needs_charset = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("application/json"))
+        .unwrap_or(false);
+    if needs_charset {
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+    }
+    response
+}
+
 fn api_router() -> Router<AppState> {
     // The browser preview calls /agent/api/*; the phone calls /api/*.
-    Router::new().nest("/api", api_routes()).nest("/agent/api", api_routes())
+    Router::new()
+        .nest("/api", api_routes())
+        .nest("/agent/api", api_routes())
+        .layer(middleware::from_fn(json_charset))
 }
 
 fn local_router() -> Router<AppState> {
@@ -690,10 +684,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         usb_key: Arc::new(Mutex::new(None)),
         devices: Arc::new(Mutex::new(Vec::new())),
         pairing,
+        pc_cache: Arc::new(Mutex::new(json!({}))),
         adb_path,
     };
 
     tokio::spawn(usb_loop(state.clone(), usb_port));
+    {
+        let cache = state.pc_cache.clone();
+        tokio::spawn(async move {
+            loop {
+                *cache.lock().unwrap() = platform::system_snapshot().await.to_json();
+                sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
 
     tracing::info!(
         "PhoneBox agent {} ready on http://127.0.0.1:{}, phone USB port {} (config: {})",
