@@ -604,9 +604,12 @@ async fn usb_loop(state: AppState, usb_port: u16) {
         if let Some(d) = devices.first() {
             let serial = &d.serial;
             adb::ensure_reverse(serial, 8765, usb_port).await;
+            let owns_provider = adb::dumpsys_package(serial).await.contains(adb::APK_PACKAGE);
+            if owns_provider {
             if let Some(key) = adb::read_usb_key(serial).await {
                 *state.usb_key.lock().unwrap() = Some(key);
                 adb::pin_certificate(serial, &state.cert.fingerprint).await;
+            }
             }
             if adb::is_installed(serial).await {
                 if !opened {

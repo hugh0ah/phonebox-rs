@@ -6,8 +6,8 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 pub const APK_PACKAGE: &str = "net.oxog.phonebox.deskpanel";
-pub const CONTENT_KEY: &str = "content://net.oxog.phonebox.deskpanel/usb/key";
-pub const CONTENT_PIN: &str = "content://net.oxog.phonebox.deskpanel/usb/pin";
+pub const CONTENT_KEY: &str = "content://net.oxog.phonebox.deskpanel.usb/key";
+pub const CONTENT_PIN: &str = "content://net.oxog.phonebox.deskpanel.usb/pin";
 
 pub fn find_adb() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PHONEBOX_ADB") {
@@ -35,6 +35,18 @@ pub fn find_adb() -> Option<PathBuf> {
             ".local/share/Android/Sdk/platform-tools/adb",
         ] {
             let p = PathBuf::from(&home).join(suffix);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        for suffix in [
+            "AppData/Local/Android/Sdk/platform-tools/adb.exe",
+            "AppData/Local/Android/Sdk/platform-tools/adb",
+            "Android/Sdk/platform-tools/adb.exe",
+        ] {
+            let p = PathBuf::from(&profile).join(suffix);
             if p.is_file() {
                 return Some(p);
             }
@@ -99,6 +111,10 @@ pub async fn devices() -> Vec<Device> {
         });
     }
     list
+}
+
+pub async fn dumpsys_package(serial: &str) -> String {
+    run(&["-s", serial, "shell", "dumpsys", "package", APK_PACKAGE]).await
 }
 
 pub async fn is_installed(serial: &str) -> bool {
