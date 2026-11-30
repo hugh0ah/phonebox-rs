@@ -186,6 +186,7 @@ pub async fn set_muted(muted: bool) -> bool { imp::set_muted(muted).await }
 pub async fn media_state() -> MediaState { imp::media_state().await }
 pub async fn media_control(action: MediaAction) -> bool { imp::media_control(action).await }
 pub async fn run_deck_action(action: DeckAction) -> bool { imp::run_deck_action(action).await }
+pub async fn focus_process(pid: u32) -> bool { imp::focus_process(pid).await }
 
 pub async fn run_command(program: &str, args: &[&str]) -> String {
     use tokio::process::Command;

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhoneBox · Panel moderno</title>
+<style>
+:root{--bg:#0b0e14;--surface:#121722;--surface2:#171e2b;--line:#232c3d;--text:#e7ecf5;--muted:#8c9bb3;--accent:#38e0b0;--accent2:#5b9dff;--warn:#ffb35c;--danger:#ff6b7a;--radius:16px}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,#16243a 0,transparent 55%),var(--bg);color:var(--text);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh}
+header{display:flex;align-items:center;gap:14px;padding:18px 26px;border-bottom:1px solid var(--line);background:rgba(11,14,20,.75);backdrop-filter:blur(12px);position:sticky;top:0;z-index:10}
+.logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(140deg,var(--accent),var(--accent2));display:grid;place-items:center;font-weight:800;color:#07110f}
+h1{font-size:17px;margin:0;letter-spacing:.2px}.sub{color:var(--muted);font-size:12px}
+.pill{margin-left:auto;display:flex;align-items:center;gap:8px;padding:7px 12px;border:1px solid var(--line);border-radius:999px;background:var(--surface);font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+nav{display:flex;gap:6px;padding:14px 26px 0;overflow:auto}
+nav button{border:1px solid transparent;background:transparent;color:var(--muted);padding:10px 16px;border-radius:12px;cursor:pointer;font:inherit;white-space:nowrap;transition:.2s}
+nav button:hover{color:var(--text);background:var(--surface)}nav button.active{color:var(--text);background:var(--surface2);border-color:var(--line);box-shadow:inset 0 -2px 0 var(--accent)}
+main{padding:22px 26px 60px;max-width:1500px;margin:auto}.tab{display:none;animation:fade .25s ease}.tab.active{display:block}@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1}}
+.grid{display:grid;gap:16px}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.card{background:linear-gradient(180deg,var(--surface2),var(--surface));border:1px solid var(--line);border-radius:var(--radius);padding:18px;box-shadow:0 14px 40px rgba(0,0,0,.22)}
+.card h2{font-size:13px;text-transform:uppercase;letter-spacing:1.4px;color:var(--muted);margin:0 0 14px}
+.metric{font-size:34px;font-weight:700;letter-spacing:-1px}.metric small{font-size:14px;color:var(--muted);font-weight:500}
+.bar{height:7px;border-radius:99px;background:#0b1019;overflow:hidden;margin-top:12px}.bar>i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .45s ease}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px dashed var(--line);font-size:13px}.kv:last-child{border:0}.kv b{font-weight:600}
+.chart{height:58px;display:flex;align-items:flex-end;gap:3px;margin-top:10px}.chart i{flex:1;background:linear-gradient(180deg,var(--accent2),var(--accent));border-radius:3px 3px 0 0;opacity:.85;min-height:2px;transition:height .3s}
+.row{display:flex;align-items:center;gap:12px}.chip{padding:4px 9px;border-radius:999px;background:#0d1420;border:1px solid var(--line);color:var(--muted);font-size:11px}
+button.act{background:var(--accent);color:#04120e;border:0;border-radius:10px;padding:9px 14px;font-weight:700;cursor:pointer}button.act:hover{filter:brightness(1.1)}
+button.ghost{border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:10px;padding:8px 13px;cursor:pointer}
+ul{list-style:none;margin:0;padding:0}.agent{padding:12px;border:1px solid var(--line);border-radius:12px;margin-bottom:10px;background:#0e1420}.agent .top{display:flex;justify-content:space-between;gap:10px}.agent .child{margin:8px 0 0 18px;padding-left:12px;border-left:2px solid var(--accent2);color:var(--muted);font-size:12px}
+.lyrics{max-height:420px;overflow:auto;line-height:2;font-size:16px;text-align:center}.lyrics div{color:var(--muted);transition:.2s}.lyrics div.now{color:var(--accent);font-weight:700;transform:scale(1.04)}
+a{color:var(--accent)}textarea,input{width:100%;background:#0b1019;border:1px solid var(--line);color:var(--text);border-radius:9px;padding:9px;font:inherit}
+@media(max-width:1100px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3,.g2{grid-template-columns:1fr}}
+@media(max-width:640px){header{padding:12px 16px}main{padding:16px}.g4,.g3,.g2{grid-template-columns:1fr}nav{padding:10px 12px}.metric{font-size:27px}}
+</style>
+</head>
+<body>
+<header><div class="logo">PB</div><div><h1>PhoneBox</h1><div class="sub">Panel de control · modelo Rust</div></div><div class="pill"><span class="dot"></span><span id="conn">conectando…</span></div></header>
+<nav id="nav">
+<button data-tab="dash" class="active">Dashboard</button><button data-tab="deck">Control Deck</button><button data-tab="agents">Agentes IA</button><button data-tab="music">Multimedia</button><button data-tab="settings">Ajustes</button>
+</nav>
+<main>
+<section id="dash" class="tab active">
+ <div class="grid g4">
+  <div class="card"><h2>CPU</h2><div class="metric"><span id="cpu">0</span><small>%</small></div><div class="bar"><i id="cpuBar"></i></div><div class="sub" id="cpuName">—</div></div>
+  <div class="card"><h2>GPU</h2><div class="metric"><span id="gpu">0</span><small>%</small></div><div class="bar"><i id="gpuBar"></i></div><div class="sub" id="gpuName">—</div></div>
+  <div class="card"><h2>RAM</h2><div class="metric"><span id="ram">0</span><small>GB</small></div><div class="bar"><i id="ramBar"></i></div><div class="sub" id="ramTotal">—</div></div>
+  <div class="card"><h2>Red</h2><div class="metric"><span id="net">0</span><small>KB/s</small></div><div class="chart" id="netChart"></div></div>
+ </div>
+ <div class="grid g2" style="margin-top:16px">
+  <div class="card"><h2>Detalles del sistema</h2><div id="sysinfo"></div></div>
+  <div class="card"><h2>GPU · VRAM y temperatura</h2><div id="gpuinfo"></div></div>
+ </div>
+</section>
+<section id="deck" class="tab"><div class="card"><h2>Páginas y botones</h2><div id="deckList"></div><div class="row" style="margin-top:14px"><input id="newPage" placeholder="Nombre de página nueva"><button class="act" id="addPage">Añadir página</button></div></div></section>
+<section id="agents" class="tab"><div class="grid g2"><div class="card"><h2>Agentes activos</h2><div id="agentList"></div></div><div class="card"><h2>Uso y servicios IA</h2><div id="serviceList"></div></div></div></section>
+<section id="music" class="tab"><div class="grid g2"><div class="card"><h2>Reproductor</h2><div id="player"></div><div class="row" style="margin-top:12px"><button class="ghost" id="shuffle">Shuffle</button><button class="ghost" id="nextTrack">Siguiente</button><button class="ghost" id="prevTrack">Anterior</button></div></div><div class="card"><h2>Letra sincronizada</h2><div class="lyrics" id="lyrics"></div></div></div></section>
+<section id="settings" class="tab"><div class="card"><h2>Conexión</h2><div id="connection"></div><p class="sub">Editores avanzados: <a href="/">ajustes clásicos</a> · <a href="/panel/index.html">panel</a></p></div></section>
+</main>
+<script>
+const $=s=>document.querySelector(s);const netHist=Array(24).fill(0);let tab='dash';
+document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.id===tab));loadTab();});
+async function j(u){try{const r=await fetch(u);return await r.json()}catch(e){return null}}
+function bar(id,v){const e=document.getElementById(id);if(e)e.style.width=Math.min(100,Math.max(0,v))+'%'}
+async function dash(){const s=await j('/api/state');if(!s||!s.pc)return;const p=s.pc;
+ $('#cpu').textContent=(p.cpu||0).toFixed(0);$('#cpuName').textContent=p.cpuName||'—';bar('cpuBar',p.cpu||0);
+ const g=p.gpu||{};$('#gpu').textContent=(g.util||0).toFixed(0);$('#gpuName').textContent=g.name||'—';bar('gpuBar',g.util||0);
+ $('#ram').textContent=(p.ramUsedGb||0).toFixed(1);$('#ramTotal').textContent='de '+(p.ramTotalGb||0).toFixed(1)+' GB';bar('ramBar',(p.ramUsedGb||0)/(p.ramTotalGb||1)*100);
+ const down=(p.netDownBps||0)/1024,up=(p.netUpBps||0)/1024;netHist.push(down+up);netHist.shift();$('#net').textContent=down.toFixed(0);
+ $('#netChart').innerHTML=netHist.map(v=>`<i style="height:${Math.max(2,Math.min(100,v))}%"></i>`).join('');
+ const kv=(k,v)=>`<div class="kv"><span>${k}</span><b>${v}</b></div>`;
+ $('#sysinfo').innerHTML=kv('CPU',p.cpuName)+kv('Temperatura CPU',p.cpuTemp!=null?p.cpuTemp.toFixed(1)+' °C':'n/d')+kv('Uptime',Math.round((p.uptimeSec||0)/60)+' min')+kv('Discos',(p.disks||[]).map(d=>d.name+':'+d.usedGb.toFixed(0)+'/'+d.totalGb.toFixed(0)+' GB').join(' · '));
+ $('#gpuinfo').innerHTML=kv('Modelo',g.name)+kv('Utilización',(g.util||0).toFixed(0)+'%')+kv('Temperatura',g.temp!=null?g.temp.toFixed(1)+' °C':'n/d')+kv('VRAM',(g.vramUsed||0).toFixed(2)+' / '+(g.vramTotal||0).toFixed(2)+' GB')+kv('Reloj',(g.clock||0).toFixed(0)+' MHz')+kv('Driver',g.driver||'—');
+}
+async function deck(){const c=await j('/api/settings');if(!c)return;const pages=c.pages||[];$('#deckList').innerHTML=pages.map(p=>`<div class="agent"><div class="top"><b>${p.icon||'•'} ${p.title||p.id}</b><span class="chip">${(p.widgets||[]).length} widgets</span></div></div>`).join('');}
+$('#addPage').onclick=async()=>{const name=$('#newPage').value.trim();if(!name)return;await fetch('/api/settings',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({pages:[{id:name.toLowerCase().replace(/\s+/g,'-'),title:name,icon:'⭐',enabled:true,widgets:[]}]})});$('#newPage').value='';deck();};
+async function agents(){const w=await j('/api/work');const sv=await j('/api/work/services');if(w){const roots=w.tree?.roots||[];const flat=[];const walk=n=>{flat.push(n);(n.children||[]).forEach(walk)};roots.forEach(walk);
+ $('#agentList').innerHTML=flat.map(a=>`<div class="agent"><div class="top"><b>${a.agent||'session'} · ${a.title||a.id}</b><span class="chip">${a.model||'—'}</span></div><div class="sub">${a.doing||a.status} · ${a.tokens||0} tokens · ${(a.contextPct||0).toFixed(0)}% contexto</div>${(a.children||[]).map(c=>`<div class="child">↳ ${c.agent}: ${c.title||c.id} · ${c.doing||c.status}</div>`).join('')}</div>`).join('')||'<p class="sub">Sin sesiones activas</p>';}
+ if(sv){$('#serviceList').innerHTML=sv.map(s=>`<div class="kv"><span>${s.name}</span><b>${s.status} · ${s.sessions} sesiones ${s.model?'· '+s.model:''}</b></div>`).join('');}}
+async function music(){const l=await j('/api/media/lyrics');const m=await j('/api/media');if(m)$('#player').innerHTML=`<div class="metric" style="font-size:20px">${m.title||'Sin reproducción'}</div><div class="sub">${m.artist||''}</div><div class="bar"><i style="width:${m.durMs?((m.posMs||0)/m.durMs*100):0}%"></i></div>`;
+ if(l){const cur=(l.lines||[]).find(x=>x.timeMs>(l.positionMs||0))||{};$('#lyrics').innerHTML=(l.lines||[]).map(x=>`<div class="${x===cur?'now':''}">${x.text}</div>`).join('')||`<div>${l.plain||'Sin letra disponible'}</div>`;}}
+$('#shuffle').onclick=()=>fetch('/api/media/spotify/shuffle',{method:'POST'}).then(music);
+$('#nextTrack').onclick=()=>fetch('/api/controls/command/next',{method:'POST'});
+$('#prevTrack').onclick=()=>fetch('/api/controls/command/prev',{method:'POST'});
+async function connection(){const i=await j('/api/info');if(!i)return;$('#conn').textContent=i.connected?'USB conectado':'sin teléfono';$('#connection').innerHTML=`<div class="kv"><span>Versión</span><b>${i.version}</b></div><div class="kv"><span>Dispositivos</span><b>${(i.devices||[]).join(', ')||'—'}</b></div><div class="kv"><span>Config</span><b>${i.configPath}</b></div><div class="kv"><span>ADB</span><b>${i.adb||'no encontrado'}</b></div>`;}
+function loadTab(){if(tab==='deck')deck();if(tab==='agents')agents();if(tab==='music')music();if(tab==='settings')connection();}
+async function boot(){const h=location.hash.slice(1);if(h&&document.querySelector(`#nav button[data-tab="${h}"]`))document.querySelector(`#nav button[data-tab="${h}"]`).click();const i=await j('/api/info');if(i)$('#conn').textContent=i.connected?'USB conectado':'sin teléfono';dash();connection();setInterval(()=>{if(tab==='dash')dash();if(tab==='music')music();if(tab==='agents')agents();},1000);}
+boot();
+</script>
+</body>
+</html>

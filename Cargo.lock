@@ -1028,9 +1028,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "clap",
  "include_dir",
  "phonebox-adb",
+ "phonebox-ai",
  "phonebox-config",
  "phonebox-lan",
  "phonebox-platform",
@@ -1039,10 +1041,20 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-stream",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "phonebox-ai"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

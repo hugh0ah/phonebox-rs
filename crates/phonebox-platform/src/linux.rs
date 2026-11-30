@@ -16,6 +16,25 @@ async fn cmd(program: &str, args: &[&str]) -> String {
     }
 }
 
+static NET_PREV: std::sync::Mutex<Option<(std::time::Instant, u64, u64)>> = std::sync::Mutex::new(None);
+
+fn net_rates() -> (f64, f64) {
+    let (rx, tx) = net_bytes();
+    let now = std::time::Instant::now();
+    let mut prev = NET_PREV.lock().unwrap();
+    match prev.as_ref() {
+        Some((t, prx, ptx)) => {
+            let dt = now.duration_since(*t).as_secs_f64();
+            let result = if dt > 0.0 {
+                (rx.saturating_sub(*prx) as f64 / dt, tx.saturating_sub(*ptx) as f64 / dt)
+            } else { (0.0, 0.0) };
+            *prev = Some((now, rx, tx));
+            result
+        }
+        None => { *prev = Some((now, rx, tx)); (0.0, 0.0) }
+    }
+}
+
 fn net_bytes() -> (u64, u64) {
     let text = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
     let (mut rx, mut tx) = (0u64, 0u64);
@@ -45,7 +64,6 @@ fn cpu_temp() -> Option<f64> {
 
 pub(super) async fn system_snapshot() -> SystemSnapshot {
     let mut s = SystemSnapshot::default();
-    let (rx0, tx0) = net_bytes();
     let a = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let cpu_a = a.lines().next().and_then(|l| {
         let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
@@ -75,10 +93,9 @@ pub(super) async fn system_snapshot() -> SystemSnapshot {
         .unwrap_or(0.0) as i64;
     s.cpu_temp = cpu_temp();
 
-    let (rx1, tx1) = net_bytes();
-    let elapsed = 0.12f64; // the CPU sampling sleep above
-    s.net_down_bps = rx1.saturating_sub(rx0) as f64 / elapsed;
-    s.net_up_bps = tx1.saturating_sub(tx0) as f64 / elapsed;
+    let (down, up) = net_rates();
+    s.net_down_bps = down;
+    s.net_up_bps = up;
 
     let query = "index,name,utilization.gpu,temperature.gpu,power.draw,power.limit,memory.used,memory.total,fan.speed,clocks.current.graphics,clocks.current.memory,driver_version";
     let gpu = cmd("nvidia-smi", &["--query-gpu", query, "--format=csv,noheader,nounits"]).await;
@@ -177,6 +194,11 @@ pub(super) async fn set_muted(muted: bool) -> bool {
         let _ = Command::new("pactl").args(["set-sink-mute", sink, &value.to_string()]).status().await;
     }
     true
+}
+
+pub(super) async fn focus_process(pid: u32) -> bool {
+    Command::new("hyprctl").args(["dispatch", "focuswindow", &format!("pid:{pid}")]).status().await.is_ok()
+        || Command::new("wmctrl").args(["-i", "-a", &pid.to_string()]).status().await.is_ok()
 }
 
 pub(super) async fn media_state() -> MediaState {

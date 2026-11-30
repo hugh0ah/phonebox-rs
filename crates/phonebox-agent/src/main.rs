@@ -1,8 +1,8 @@
-//! PhoneBox agent rewritten in Rust.
+﻿//! PhoneBox agent rewritten in Rust.
 //! Wire-compatible with the original .NET agent: same settings UI, same panel
 //! assets, same adb reverse flow and TLS certificate pinning.
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response, Sse};
@@ -13,6 +13,7 @@ use include_dir::{include_dir, Dir};
 use phonebox_adb::{self as adb, Device};
 use phonebox_config::{get_bool, get_str, get_u64, ConfigStore};
 use phonebox_lan::{self as lan, Access, LanConfig, Pairing};
+use phonebox_ai as ai;
 use phonebox_platform::{self as platform, DeckAction, MediaAction, ProcessInfo};
 use phonebox_security::{self as security, AgentCertificate, AGENT_VERSION};
 use serde_json::{json, Value};
@@ -44,6 +45,8 @@ struct AppState {
     devices: Arc<Mutex<Vec<Device>>>,
     pairing: Arc<Pairing>,
     pc_cache: Arc<Mutex<Value>>,
+    lyrics_cache: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    spotify_verifier: Arc<Mutex<String>>,
     adb_path: Option<std::path::PathBuf>,
 }
 
@@ -100,6 +103,13 @@ async fn panel(Path(name): Path<String>) -> Response {
     match WWW.get_file(&name) {
         Some(f) => file_response(f.contents(), mime(&name)),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+async fn modern() -> Response {
+    match WWW.get_file("modern.html") {
+        Some(f) => file_response(f.contents(), "text/html; charset=utf-8"),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -236,102 +246,21 @@ async fn get_state(State(s): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn read_opencode_sessions() -> Vec<Value> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    let path = std::path::Path::new(&home).join(".local/state/opencode/service.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return vec![];
-    };
-    let Ok(service) = serde_json::from_str::<Value>(&text) else {
-        return vec![];
-    };
-    let (Some(url), Some(password)) = (
-        service.get("url").and_then(Value::as_str),
-        service.get("password").and_then(Value::as_str),
-    ) else {
-        return vec![];
-    };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok();
-    let Some(client) = client else { return vec![] };
-    let Ok(res) = client
-        .get(format!("{url}/api/session"))
-        .basic_auth("opencode", Some(password))
-        .send()
-        .await
-    else {
-        return vec![];
-    };
-    let Ok(body) = res.json::<Value>().await else {
-        return vec![];
-    };
-    let Some(items) = body.get("data").and_then(Value::as_array) else {
-        return vec![];
-    };
-    let cutoff = now_ms() - 3 * 3600_000;
-    let mut out = Vec::new();
-    for item in items {
-        let updated = item
-            .get("time")
-            .and_then(|t| t.get("updated"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if updated < cutoff {
-            continue;
-        }
-        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-        let directory = item
-            .get("location")
-            .and_then(|l| l.get("directory"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let model = item
-            .get("model")
-            .and_then(|m| m.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let tokens = item.get("tokens").and_then(Value::as_object);
-        let total = tokens
-            .map(|t| {
-                t.get("input").and_then(Value::as_u64).unwrap_or(0)
-                    + t.get("output").and_then(Value::as_u64).unwrap_or(0)
-                    + t.get("reasoning").and_then(Value::as_u64).unwrap_or(0)
-                    + t.get("cache")
-                        .and_then(|c| c.get("read"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-            })
-            .unwrap_or(0);
-        out.push(json!({
-            "id": format!("opencode:{id}"),
-            "tool": "opencode",
-            "name": title,
-            "title": title,
-            "project": std::path::Path::new(directory).file_name().and_then(|s| s.to_str()).unwrap_or(""),
-            "status": if item.get("outcome").and_then(Value::as_str) == Some("succeeded") { "done" } else { "busy" },
-            "since": updated,
-            "startedAt": item.get("time").and_then(|t| t.get("created")).and_then(Value::as_i64).unwrap_or(updated),
-            "model": model,
-            "totalTokens": total,
-        }));
-    }
-    out.sort_by(|a, b| {
-        b.get("since")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .cmp(&a.get("since").and_then(Value::as_i64).unwrap_or(0))
-    });
-    out.truncate(50);
-    out
-}
 
 async fn get_work() -> Json<Value> {
-    Json(json!({ "sessions": read_opencode_sessions().await, "github": [] }))
+    Json(json!({
+        "sessions": ai::sessions().await,
+        "tree": ai::orchestration_tree().await,
+        "github": []
+    }))
+}
+
+async fn get_work_services() -> Json<Value> { Json(ai::services().await) }
+async fn get_work_tree() -> Json<Value> { Json(ai::orchestration_tree().await) }
+
+async fn work_focus(Json(value): Json<Value>) -> StatusCode {
+    let pid = value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if pid > 0 && platform::focus_process(pid).await { StatusCode::NO_CONTENT } else { StatusCode::BAD_REQUEST }
 }
 
 async fn stream(
@@ -512,6 +441,168 @@ fn lan_router(config: Arc<ConfigStore>) -> Router<AppState> {
     }))
 }
 
+fn b64url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn spotify_token(cfg: &Value) -> Option<String> {
+    cfg.get("spotify").and_then(|s| s.get("accessToken")).and_then(Value::as_str).map(str::to_string)
+}
+
+async fn spotify_api(token: &str, path: &str) -> Option<Value> {
+    reqwest::Client::new()
+        .get(format!("https://api.spotify.com/v1{path}"))
+        .bearer_auth(token)
+        .send().await.ok()?.json::<Value>().await.ok()
+}
+
+async fn get_lyrics(
+    State(s): State<AppState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let mut media = platform::media_state().await;
+    if let Some(a) = q.get("artist") { media.artist = a.clone(); }
+    if let Some(t) = q.get("title") { media.title = t.clone(); }
+    let key = format!("{}|{}", media.artist.to_lowercase(), media.title.to_lowercase());
+    if let Some(cached) = s.lyrics_cache.lock().unwrap().get(&key).cloned() {
+        return Json(cached);
+    }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(6)).build().ok();
+    let mut result = json!({
+        "artist": media.artist, "title": media.title,
+        "positionMs": media.pos_ms, "durationMs": media.dur_ms,
+        "lines": [], "plain": "", "synced": false, "source": "lrclib"
+    });
+    if let (Some(client), false) = (client, key.trim().is_empty() || key == "|") {
+        if let Ok(res) = client
+            .get("https://lrclib.net/api/get")
+            .query(&[("artist", &media.artist), ("track_name", &media.title)])
+            .header("User-Agent", format!("PhoneBox/{}", AGENT_VERSION))
+            .send().await
+        {
+            if let Ok(body) = res.json::<Value>().await {
+                let synced = body.get("syncedLyrics").and_then(Value::as_str).unwrap_or("");
+                let plain = body.get("plainLyrics").and_then(Value::as_str).unwrap_or("").to_string();
+                let mut lines = Vec::new();
+                for line in synced.lines() {
+                    if let Some(rest) = line.strip_prefix('[') {
+                        if let Some((ts, text)) = rest.split_once(']') {
+                            let parts: Vec<&str> = ts.split(':').collect();
+                            if parts.len() >= 2 {
+                                let min = parts[0].parse::<f64>().unwrap_or(0.0);
+                                let sec = parts[1].parse::<f64>().unwrap_or(0.0);
+                                lines.push(json!({ "timeMs": ((min * 60.0 + sec) * 1000.0) as u64, "text": text }));
+                            }
+                        }
+                    }
+                }
+                result = json!({
+                    "artist": media.artist, "title": media.title,
+                    "positionMs": media.pos_ms, "durationMs": media.dur_ms,
+                    "lines": lines, "plain": plain, "synced": !synced.is_empty(),
+                    "source": "lrclib"
+                });
+            }
+        }
+    }
+    s.lyrics_cache.lock().unwrap().insert(key, result.clone());
+    Json(result)
+}
+
+async fn spotify_shuffle(State(s): State<AppState>) -> Json<Value> {
+    let cfg = s.config.get();
+    let on = !cfg.get("spotify").and_then(|x| x.get("shuffle")).and_then(Value::as_bool).unwrap_or(false);
+    let mut patch = json!({});
+    patch["spotify"]["shuffle"] = json!(on);
+    let _ = s.config.put(patch, None);
+    if which_playerctl() {
+        let value = if on { "on" } else { "off" };
+        platform::run_command("playerctl", &["shuffle", value]).await;
+    }
+    Json(json!({ "shuffle": on }))
+}
+
+fn which_playerctl() -> bool {
+    std::env::var("PATH").ok().map(|p| std::env::split_paths(&p).any(|d| d.join("playerctl").is_file())).unwrap_or(false)
+}
+
+async fn spotify_queue(State(s): State<AppState>) -> Json<Value> {
+    let cfg = s.config.get();
+    match spotify_token(&cfg) {
+        Some(token) => Json(spotify_api(&token, "/me/player/queue").await.unwrap_or(json!({ "linked": true, "items": [] }))),
+        None => Json(json!({ "linked": false, "items": [] })),
+    }
+}
+
+async fn spotify_playlists(State(s): State<AppState>) -> Json<Value> {
+    let cfg = s.config.get();
+    match spotify_token(&cfg) {
+        Some(token) => Json(spotify_api(&token, "/me/playlists?limit=50").await.unwrap_or(json!({ "linked": true, "items": [] }))),
+        None => Json(json!({ "linked": false, "items": [] })),
+    }
+}
+
+async fn spotify_play_playlist(State(s): State<AppState>, Json(value): Json<Value>) -> StatusCode {
+    let Some(uri) = value.get("uri").and_then(Value::as_str) else { return StatusCode::BAD_REQUEST };
+    let cfg = s.config.get();
+    let Some(token) = spotify_token(&cfg) else { return StatusCode::FORBIDDEN };
+    let client = reqwest::Client::new();
+    let res = client.put("https://api.spotify.com/v1/me/player/play")
+        .bearer_auth(token)
+        .json(&json!({ "context_uri": uri }))
+        .send().await;
+    if res.map(|r| r.status().is_success()).unwrap_or(false) { StatusCode::NO_CONTENT } else { StatusCode::BAD_GATEWAY }
+}
+
+async fn spotify_auth_start(State(s): State<AppState>) -> Json<Value> {
+    let cfg = s.config.get();
+    let Some(client_id) = cfg.get("spotify").and_then(|x| x.get("clientId")).and_then(Value::as_str) else {
+        return Json(json!({ "error": "set spotify.clientId in settings first" }));
+    };
+    use sha2::{Digest, Sha256};
+    let verifier = security::random_token(32);
+    *s.spotify_verifier.lock().unwrap() = verifier.clone();
+    let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
+    let url = format!(
+        "https://accounts.spotify.com/authorize?response_type=code&client_id={}&scope=user-read-playback-state%20user-modify-playback-state%20playlist-read-private&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fapi%2Fmedia%2Fspotify%2Fcallback&code_challenge_method=S256&code_challenge={}&state=phonebox",
+        client_id, challenge
+    );
+    Json(json!({ "url": url }))
+}
+
+async fn spotify_callback(State(s): State<AppState>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let Some(code) = q.get("code") else { return (StatusCode::BAD_REQUEST, "missing code").into_response() };
+    let cfg = s.config.get();
+    let Some(client_id) = cfg.get("spotify").and_then(|x| x.get("clientId")).and_then(Value::as_str) else {
+        return (StatusCode::BAD_REQUEST, "missing clientId").into_response();
+    };
+    let verifier = s.spotify_verifier.lock().unwrap().clone();
+    let client = reqwest::Client::new();
+    let res = client.post("https://accounts.spotify.com/api/token")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", "http://127.0.0.1:8765/api/media/spotify/callback"),
+            ("client_id", client_id),
+            ("code_verifier", verifier.as_str()),
+        ]).send().await;
+    match res {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(tokens) = r.json::<Value>().await {
+                let mut patch = json!({});
+                patch["spotify"]["accessToken"] = tokens.get("access_token").cloned().unwrap_or(json!(""));
+                patch["spotify"]["refreshToken"] = tokens.get("refresh_token").cloned().unwrap_or(json!(""));
+                let _ = s.config.put(patch, None);
+                return (StatusCode::OK, "Spotify vinculado; puedes cerrar esta ventana.").into_response();
+            }
+            (StatusCode::BAD_GATEWAY, "token parse failed").into_response()
+        }
+        Ok(r) => (StatusCode::BAD_GATEWAY, format!("status {}", r.status())).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/settings", get(get_settings).put(put_settings))
@@ -521,6 +612,9 @@ fn api_routes() -> Router<AppState> {
         .route("/phones", get(get_phones))
         .route("/state", get(get_state))
         .route("/work", get(get_work))
+        .route("/work/services", get(get_work_services))
+        .route("/work/tree", get(get_work_tree))
+        .route("/work/focus", post(work_focus))
         .route("/lan", get(get_lan))
         .route("/stream", get(stream))
         .route("/pair/status", get(pair_status))
@@ -528,6 +622,13 @@ fn api_routes() -> Router<AppState> {
         .route("/pair/claim", post(pair_claim))
         .route("/pair", get(pair_status))
         .route("/media", get(get_media))
+        .route("/media/lyrics", get(get_lyrics))
+        .route("/media/spotify/shuffle", post(spotify_shuffle))
+        .route("/media/spotify/queue", get(spotify_queue))
+        .route("/media/spotify/playlists", get(spotify_playlists))
+        .route("/media/spotify/play-playlist", post(spotify_play_playlist))
+        .route("/media/spotify/auth/start", get(spotify_auth_start))
+        .route("/media/spotify/callback", get(spotify_callback))
         .route("/volume", get(get_volume).put(put_volume))
         .route("/procs", get(get_procs))
         .route("/procs/:pid", axum::routing::delete(kill_proc))
@@ -574,6 +675,7 @@ fn api_router() -> Router<AppState> {
 fn local_router() -> Router<AppState> {
     Router::new()
         .route("/", get(index))
+        .route("/modern", get(modern))
         .route("/favicon.ico", get(favicon))
         .route("/panel/*name", get(panel))
         .merge(api_router())
@@ -685,6 +787,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         devices: Arc::new(Mutex::new(Vec::new())),
         pairing,
         pc_cache: Arc::new(Mutex::new(json!({}))),
+        lyrics_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        spotify_verifier: Arc::new(Mutex::new(String::new())),
         adb_path,
     };
 

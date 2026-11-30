@@ -14,6 +14,8 @@ axum.workspace = true
 axum-server.workspace = true
 rustls.workspace = true
 reqwest.workspace = true
+sha2.workspace = true
+base64.workspace = true
 clap.workspace = true
 include_dir.workspace = true
 tokio-stream = { version = "0.1", features = ["time"] }
@@ -22,3 +24,4 @@ phonebox-security = { path = "../phonebox-security" }
 phonebox-adb = { path = "../phonebox-adb" }
 phonebox-platform = { path = "../phonebox-platform" }
 phonebox-lan = { path = "../phonebox-lan" }
+phonebox-ai = { path = "../phonebox-ai" }

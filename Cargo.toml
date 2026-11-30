@@ -6,6 +6,7 @@ members = [
     "crates/phonebox-adb",
     "crates/phonebox-platform",
     "crates/phonebox-lan",
+    "crates/phonebox-ai",
     "crates/phonebox-agent",
 ]
 
