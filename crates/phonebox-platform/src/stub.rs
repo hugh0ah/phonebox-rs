@@ -9,4 +9,7 @@ pub(super) async fn set_muted(_muted: bool) -> bool { false }
 pub(super) async fn focus_process(_pid: u32) -> bool { false }
 pub(super) async fn media_state() -> MediaState { MediaState::default() }
 pub(super) async fn media_control(_action: MediaAction) -> bool { false }
+pub(super) async fn open_spotify() -> bool { false }
+pub(super) fn media_art_path() -> Option<std::path::PathBuf> { None }
+pub(super) fn start_watchers() {}
 pub(super) async fn run_deck_action(_action: DeckAction) -> bool { false }

@@ -1,6 +1,16 @@
 use super::*;
+use std::ffi::c_void;
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+
+#[path = "windows_gpu.rs"]
+mod gpu;
+#[path = "windows_net.rs"]
+mod net;
+#[path = "windows_pdh.rs"]
+mod pdh;
 
 async fn ps(script: &str) -> String {
     match Command::new("powershell")
@@ -9,34 +19,6 @@ async fn ps(script: &str) -> String {
     {
         Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Err(_) => String::new(),
-    }
-}
-
-use std::sync::Mutex;
-use std::time::Instant;
-
-static NET_PREV: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
-
-fn as_f64(v: Option<&Value>) -> f64 { v.and_then(Value::as_f64).unwrap_or(0.0) }
-fn opt_f64(v: Option<&Value>) -> Option<f64> { v.and_then(Value::as_f64) }
-
-/// Cumulative interface byte counters (excludes loopback and virtual adapters),
-/// sampled once per call; the rate is computed from the exact dt to the previous sample.
-fn net_counters() -> (u64, u64) {
-    let script = r#"
-$a = @(Get-NetAdapterStatistics -ErrorAction SilentlyContinue | Where-Object {
-  $_.Name -notmatch 'Loopback|Teredo|Hyper-V|vSwitch|Virtual'
-})
-$rx = [double](($a | Measure-Object -Property ReceivedBytes -Sum).Sum)
-$tx = [double](($a | Measure-Object -Property SentBytes -Sum).Sum)
-[pscustomobject]@{ rx=$rx; tx=$tx } | ConvertTo-Json -Compress
-"#;
-    match serde_json::from_str::<Value>(&ps_blocking(script)) {
-        Ok(j) => (
-            as_f64(j.get("rx")) as u64,
-            as_f64(j.get("tx")) as u64,
-        ),
-        Err(_) => (0, 0),
     }
 }
 
@@ -49,80 +31,217 @@ fn ps_blocking(script: &str) -> String {
         .unwrap_or_default()
 }
 
-fn net_rates() -> (f64, f64) {
-    let (rx, tx) = net_counters();
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    fn GetTickCount64() -> u64;
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetDiskFreeSpaceExW(
+        root: *const u16,
+        free: *mut u64,
+        total: *mut u64,
+        total_free: *mut u64,
+    ) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(
+        hkey: isize,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+struct CpuMeter {
+    previous: Option<(u64, u64)>, // idle, total
+    at: Option<Instant>,
+    value: f64,
+}
+
+static CPU: Mutex<CpuMeter> = Mutex::new(CpuMeter {
+    previous: None,
+    at: None,
+    value: 0.0,
+});
+
+fn cpu_times() -> (u64, u64) {
+    let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
+    unsafe {
+        GetSystemTimes(&mut idle, &mut kernel, &mut user);
+    }
+    // Kernel time includes idle time, as in GetSystemTimes' documentation.
+    (idle, kernel + user)
+}
+
+fn cpu_usage() -> f64 {
+    let mut cpu = CPU.lock().unwrap_or_else(|error| error.into_inner());
     let now = Instant::now();
-    let mut prev = NET_PREV.lock().unwrap();
-    match prev.as_ref() {
-        Some((t, prx, ptx)) => {
-            let dt = now.duration_since(*t).as_secs_f64();
-            let result = if dt > 0.0 {
-                (
-                    rx.saturating_sub(*prx) as f64 / dt,
-                    tx.saturating_sub(*ptx) as f64 / dt,
-                )
-            } else { (0.0, 0.0) };
-            *prev = Some((now, rx, tx));
-            result
-        }
-        None => {
-            *prev = Some((now, rx, tx));
-            (0.0, 0.0)
+    // /api/state and the stream both ask; a reading over a few milliseconds
+    // would be noise, so keep the last one for about a second.
+    if cpu
+        .at
+        .is_some_and(|at| now.duration_since(at) < Duration::from_millis(900))
+    {
+        return cpu.value;
+    }
+    let (idle, total) = cpu_times();
+    if let Some((previous_idle, previous_total)) = cpu.previous {
+        let total_delta = total.saturating_sub(previous_total);
+        let idle_delta = idle.saturating_sub(previous_idle);
+        if total_delta > 0 {
+            let busy = total_delta.saturating_sub(idle_delta) as f64;
+            cpu.value = (busy * 100.0 / total_delta as f64).clamp(0.0, 100.0);
         }
     }
+    cpu.previous = Some((idle, total));
+    cpu.at = Some(now);
+    cpu.value
+}
+
+fn cpu_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        registry_string(
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "ProcessorNameString",
+        )
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "CPU".to_string())
+    })
+}
+
+fn registry_string(subkey: &str, value: &str) -> Option<String> {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    let subkey = pdh::wide(subkey);
+    let value = pdh::wide(value);
+    let mut buffer = [0u16; 256];
+    let mut size = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr() as *mut c_void,
+            &mut size,
+        )
+    };
+    (status == 0).then(|| pdh::utf16z_units(&buffer))
+}
+
+fn memory() -> (f64, f64) {
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return (0.0, 0.0);
+    }
+    let used = (status.total_phys - status.avail_phys) as f64 / GIB;
+    let total = status.total_phys as f64 / GIB;
+    (round2(used), round2(total))
+}
+
+fn disks() -> Vec<DiskInfo> {
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut list = Vec::new();
+    for letter in 0..26u32 {
+        if mask & (1 << letter) == 0 {
+            continue;
+        }
+        let name = (b'A' + letter as u8) as char;
+        let root = pdh::wide(&format!("{name}:\\"));
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+            continue;
+        }
+        let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+        if unsafe {
+            GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, &mut total_free)
+        } == 0
+        {
+            continue;
+        }
+        list.push(DiskInfo {
+            name: format!("{name}:"),
+            used_gb: round2((total - total_free) as f64 / GIB),
+            total_gb: round2(total as f64 / GIB),
+        });
+    }
+    list
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn uptime_sec() -> i64 {
+    (unsafe { GetTickCount64() } / 1000) as i64
 }
 
 pub(super) async fn system_snapshot() -> SystemSnapshot {
-    let script = r#"
-$cpu = @(Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction SilentlyContinue | ForEach-Object { $_.CounterSamples } | ForEach-Object { $_.CookedValue })
-if ($cpu.Count -eq 0) { $cpu = @((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average) }
-$o = Get-CimInstance Win32_OperatingSystem
-$temp = $null
-try { $temp = [double](@(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | Select-Object -First 1)[0].CurrentTemperature)/10.0 - 273.15 } catch {}
-$d = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
-  [pscustomobject]@{ name=$_.DeviceID; totalGb=[math]::Round([double]$_.Size/1GB,2); usedGb=[math]::Round([double]($_.Size - $_.FreeSpace)/1GB,2) }
-})
-[pscustomobject]@{
-  cpu=[double]$cpu[0]
-  cpuTemp=$temp
-  cpuName=(Get-CimInstance Win32_Processor).Name
-  ramTotalGb=[math]::Round($o.TotalVisibleMemorySize/1MB,2)
-  ramUsedGb=[math]::Round(($o.TotalVisibleMemorySize-$o.FreePhysicalMemory)/1MB,2)
-  uptimeSec=[long]((Get-Date)-$o.LastBootUpTime).TotalSeconds
-  disks=$d
-} | ConvertTo-Json -Compress -Depth 5
-"#;
-    let mut s = SystemSnapshot::default();
-    if let Ok(j) = serde_json::from_str::<Value>(&ps(script).await) {
-        s.cpu = as_f64(j.get("cpu"));
-        s.cpu_temp = opt_f64(j.get("cpuTemp"));
-        s.cpu_name = j.get("cpuName").and_then(Value::as_str).unwrap_or("").to_string();
-        s.ram_total_gb = as_f64(j.get("ramTotalGb"));
-        s.ram_used_gb = as_f64(j.get("ramUsedGb"));
-        let (down, up) = net_rates();
-        s.net_down_bps = down;
-        s.net_up_bps = up;
-        s.uptime_sec = j.get("uptimeSec").and_then(Value::as_i64).unwrap_or(0);
-        if let Some(disks) = j.get("disks").and_then(Value::as_array) {
-            for d in disks {
-                s.disks.push(DiskInfo {
-                    name: d.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                    total_gb: as_f64(d.get("totalGb")),
-                    used_gb: as_f64(d.get("usedGb")),
-                });
-            }
-        }
-    }
+    let (down, up) = net::rates();
+    let (ram_used, ram_total) = memory();
+    let mut s = SystemSnapshot {
+        cpu: cpu_usage(),
+        cpu_name: cpu_name().to_string(),
+        ram_used_gb: ram_used,
+        ram_total_gb: ram_total,
+        net_down_bps: down,
+        net_up_bps: up,
+        disks: disks(),
+        uptime_sec: uptime_sec(),
+        ..Default::default()
+    };
     let query = "index,name,utilization.gpu,temperature.gpu,power.draw,power.limit,memory.used,memory.total,fan.speed,clocks.current.graphics,clocks.current.memory,driver_version";
-    let gpu = super::run_command("nvidia-smi", &["--query-gpu", query, "--format=csv,noheader,nounits"]).await;
-    s.gpus = gpu.lines().filter_map(super::parse_nvidia_line).collect();
+    let args = ["--query-gpu", query, "--format=csv,noheader,nounits"];
+    let (nvidia_smi, windows) = tokio::join!(
+        super::run_command_timeout("nvidia-smi", &args, Duration::from_secs(3)),
+        tokio::task::spawn_blocking(gpu::sample)
+    );
+    let nvidia: Vec<GpuInfo> = nvidia_smi
+        .lines()
+        .filter_map(super::parse_nvidia_line)
+        .collect();
+    // nvidia-smi only covers one vendor. The Windows counters cover every
+    // adapter (AMD, Intel, NVIDIA) and also fill the fields nvidia-smi
+    // leaves empty (shared memory, power limit share, fan rpm, temp limit).
+    // D3DKMT/PDH work is synchronous (and the first call also reads the
+    // driver versions through PowerShell): keep it off the async workers.
+    s.gpus = super::compose_gpus(&[nvidia, windows.unwrap_or_default()]);
     s.gpu = s.gpus.first().cloned();
     s
 }
 
 pub(super) async fn processes() -> Vec<ProcessInfo> {
     let script = r#"
-Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,@{n='memMb';e={[math]::Round($_.WorkingSet64/1MB,1)}} | ConvertTo-Json -Compress -Depth 4
+Get-Process | Sort-Object CPU -Descending | Select-Object -First 60 Id,ProcessName,CPU,@{n='memMb';e={[math]::Round($_.WorkingSet64/1MB,1)}} | ConvertTo-Json -Compress -Depth 4
 "#;
     let mut out = Vec::new();
     if let Ok(j) = serde_json::from_str::<Value>(&ps(script).await) {
@@ -151,11 +270,17 @@ fn has(program: &str) -> bool {
 }
 
 pub(super) async fn audio_state() -> AudioState {
-    let volume = if has("nircmd") {
-        super::run_command("nircmd", &["getsndvolume"]).await
-            .split_whitespace().last().and_then(|v| v.parse().ok()).unwrap_or(50)
-    } else { 50 };
-    AudioState { volume, muted: false, can_control: true }
+    if let Some(audio) = live_value().and_then(|v| v.get("audio").cloned()) {
+        return AudioState {
+            volume: audio.get("volume").and_then(Value::as_u64).unwrap_or(50) as u32,
+            muted: audio.get("muted").and_then(Value::as_bool).unwrap_or(false),
+            can_control: audio
+                .get("canControl")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        };
+    }
+    AudioState { volume: 50, muted: false, can_control: true }
 }
 
 async fn keybd(vk: u8, times: u32) -> bool {
@@ -166,6 +291,11 @@ async fn keybd(vk: u8, times: u32) -> bool {
 }
 
 pub(super) async fn set_volume(percent: u32) -> bool {
+    // The persistent SMTC/CoreAudio helper sets the exact level. The keybd
+    // fallback is only used before the helper is ready.
+    if let Some(ok) = helper_command("volume", json!(percent)).await {
+        return ok;
+    }
     if has("nircmd") {
         return Command::new("nircmd").args(["setsndvolume", &percent.to_string(), "0"]).status().await.is_ok();
     }
@@ -178,6 +308,9 @@ pub(super) async fn set_volume(percent: u32) -> bool {
 }
 
 pub(super) async fn set_muted(muted: bool) -> bool {
+    if let Some(ok) = helper_command("mute", json!(muted)).await {
+        return ok;
+    }
     if has("nircmd") {
         let arg = if muted { "mutesndvolume" } else { "unmutesndvolume" };
         return Command::new("nircmd").arg(arg).status().await.is_ok();
@@ -187,34 +320,250 @@ pub(super) async fn set_muted(muted: bool) -> bool {
 
 pub(super) async fn focus_process(pid: u32) -> bool {
     let script = format!(r#"
-$names = @('WindowsTerminal.exe','powershell.exe','pwsh.exe','cmd.exe','conhost.exe','kitty.exe','alacritty.exe','wezterm.exe')
 $p = Get-CimInstance Win32_Process -Filter "ProcessId={pid}" -ErrorAction SilentlyContinue
-for ($i=0; $i -lt 12 -and $p -and $p.Name -notin $names; $i++) {{
+Add-Type -Namespace W -Name F -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+[DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+'@
+for ($i=0; $i -lt 12 -and $p; $i++) {{
+  $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+  if ($proc -and $proc.MainWindowHandle -ne 0) {{
+    $h = $proc.MainWindowHandle
+    $fg = [W.F]::GetForegroundWindow()
+    [uint32]$fgPid = 0; [uint32]$targetPid = 0
+    $fgThread = [W.F]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+    $targetThread = [W.F]::GetWindowThreadProcessId($h, [ref]$targetPid)
+    [W.F]::ShowWindow($h, 9) | Out-Null
+    # Windows refuses foreground changes from background processes unless we
+    # attach to the current foreground thread; the Alt tap unlocks the queue.
+    [W.F]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [W.F]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    if ($fgThread -ne 0 -and $fgThread -ne $targetThread) {{
+      [W.F]::AttachThreadInput($fgThread, $targetThread, $true) | Out-Null
+    }}
+    [W.F]::BringWindowToTop($h) | Out-Null
+    [W.F]::SetForegroundWindow($h) | Out-Null
+    if ($fgThread -ne 0 -and $fgThread -ne $targetThread) {{
+      [W.F]::AttachThreadInput($fgThread, $targetThread, $false) | Out-Null
+    }}
+    Start-Sleep -Milliseconds 120
+    if ([W.F]::GetForegroundWindow() -eq $h) {{ 'ok'; exit 0 }}
+  }}
   $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue
 }}
-if (-not $p) {{ exit 1 }}
-$proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-if (-not $proc -or $proc.MainWindowHandle -eq 0) {{ exit 2 }}
-Add-Type -Namespace W -Name F -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'
-[W.F]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
-[W.F]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
-'ok'
+exit 2
 "#);
     ps(&script).await == "ok"
 }
 
+fn friendly_app(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let name = if lower.contains("spotify") {
+        "Spotify"
+    } else if lower.contains("msedge") {
+        "Edge"
+    } else if lower.contains("chrome") {
+        "Chrome"
+    } else if lower.contains("firefox") {
+        "Firefox"
+    } else if lower.contains("vlc") {
+        "VLC"
+    } else if lower.contains("foobar") {
+        "foobar2000"
+    } else if lower.contains("music.ui") || lower.contains("zunemusic") {
+        "Media Player"
+    } else if lower.contains("tidal") {
+        "TIDAL"
+    } else if lower.contains("deezer") {
+        "Deezer"
+    } else {
+        raw.trim_end_matches(".exe")
+    };
+    name.to_string()
+}
+
+fn live_value() -> Option<Value> {
+    let path = std::env::temp_dir().join("phonebox-live.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 pub(super) async fn media_state() -> MediaState {
-    MediaState::default()
+    let Some(value) = live_value() else { return MediaState::default() };
+    if value.get("version").and_then(Value::as_u64) != Some(2) {
+        return MediaState::default();
+    }
+    let sampled_at = value.get("ts").and_then(Value::as_i64).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    // A helper that died must not leave yesterday's song frozen on screen.
+    if sampled_at > 0 && now.saturating_sub(sampled_at) > 8_000 {
+        return MediaState::default();
+    }
+    let media = value.get("media").cloned().unwrap_or_default();
+    let art = media.get("art").and_then(Value::as_bool).unwrap_or(false)
+        && media_art_path().map(|p| p.is_file()).unwrap_or(false);
+    let art_version = media.get("artVersion").and_then(Value::as_u64).unwrap_or(0);
+    MediaState {
+        app: friendly_app(media.get("app").and_then(Value::as_str).unwrap_or("")),
+        title: media.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+        artist: media.get("artist").and_then(Value::as_str).unwrap_or("").to_string(),
+        album: media.get("album").and_then(Value::as_str).unwrap_or("").to_string(),
+        playing: media.get("playing").and_then(Value::as_bool).unwrap_or(false),
+        pos_ms: media.get("posMs").and_then(Value::as_u64).unwrap_or(0),
+        dur_ms: media.get("durMs").and_then(Value::as_u64).unwrap_or(0),
+        art,
+        art_mime: media.get("artMime").and_then(Value::as_str).unwrap_or("").to_string(),
+        art_url: if art { format!("/api/media/art?v={art_version}") } else { String::new() },
+        art_version,
+        can_seek: media.get("canSeek").and_then(Value::as_bool).unwrap_or(false),
+        shuffle: media.get("shuffle").and_then(Value::as_bool).unwrap_or(false),
+        source: "smtc".to_string(),
+        sampled_at,
+    }
+}
+
+fn command_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(name)
+}
+
+async fn helper_command(action: &str, value: Value) -> Option<bool> {
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let ack_path = command_path("phonebox-media-ack.json");
+    let _ = std::fs::remove_file(&ack_path);
+    let tmp = command_path("phonebox-media-cmd.tmp");
+    let cmd_path = command_path("phonebox-media-cmd.json");
+    let body = json!({ "id": id, "action": action, "value": value });
+    std::fs::write(&tmp, body.to_string()).ok()?;
+    std::fs::rename(&tmp, &cmd_path).ok()?;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let Ok(text) = std::fs::read_to_string(&ack_path) else { continue };
+        let Ok(ack) = serde_json::from_str::<Value>(&text) else { continue };
+        if ack.get("id").and_then(Value::as_str) == Some(id.as_str()) {
+            return Some(ack.get("ok").and_then(Value::as_bool).unwrap_or(false));
+        }
+    }
+    None
 }
 
 pub(super) async fn media_control(action: MediaAction) -> bool {
+    let (name, value) = match action {
+        MediaAction::PlayPause => ("playpause", Value::Null),
+        MediaAction::Next => ("next", Value::Null),
+        MediaAction::Prev => ("prev", Value::Null),
+        MediaAction::Stop => ("stop", Value::Null),
+        MediaAction::Seek(ms) => ("seek", json!(ms)),
+        MediaAction::Shuffle(on) => ("shuffle", json!(on)),
+    };
+    if let Some(ok) = helper_command(name, value).await {
+        return ok;
+    }
     let vk = match action {
         MediaAction::PlayPause => 0xB3,
         MediaAction::Next => 0xB0,
         MediaAction::Prev => 0xB1,
         MediaAction::Stop => 0xB2,
+        MediaAction::Seek(_) | MediaAction::Shuffle(_) => return false,
     };
     keybd(vk, 2).await
+}
+
+pub(super) async fn open_spotify() -> bool {
+    Command::new("cmd")
+        .args(["/c", "start", "", "spotify:"])
+        .spawn()
+        .is_ok()
+}
+
+pub(super) fn media_art_path() -> Option<std::path::PathBuf> {
+    Some(std::env::temp_dir().join("phonebox-media-art"))
+}
+
+fn live_is_healthy() -> bool {
+    let Ok(text) = std::fs::read_to_string(command_path("phonebox-live.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    if value.get("version").and_then(Value::as_u64) != Some(2) {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ts = value.get("ts").and_then(Value::as_i64).unwrap_or(0);
+    now.saturating_sub(ts) < 4_000
+}
+
+/// Replaces the previous helper generation: a helper left over from an older
+/// agent would keep writing an incompatible live file and holding the mutex.
+fn stop_helpers() {
+    let script = r#"Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*phonebox-live-helper.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; 'ok'"#;
+    let mut command = std::process::Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = command.output();
+}
+
+fn ensure_helper() {
+    if live_is_healthy() {
+        return;
+    }
+    stop_helpers();
+    let script = command_path("phonebox-live-helper.ps1");
+    let source = include_str!("media_helper.ps1");
+    let same = std::fs::read_to_string(&script)
+        .map(|current| current == source)
+        .unwrap_or(false);
+    if !same {
+        let _ = std::fs::write(&script, source);
+    }
+    let mut command = std::process::Command::new("powershell");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ]);
+    command.arg(&script);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = command.spawn();
+}
+
+pub(super) fn start_watchers() {
+    ensure_helper();
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(4));
+            ensure_helper();
+        }
+    });
 }
 
 pub(super) async fn run_deck_action(action: DeckAction) -> bool {

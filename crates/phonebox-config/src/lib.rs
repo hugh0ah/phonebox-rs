@@ -210,7 +210,25 @@ impl ConfigStore {
         }
         let mut merged = self.value.lock().unwrap().clone();
         merge(&mut merged, &value);
-        let bytes = serde_json::to_vec_pretty(&merged).map_err(|_| Conflict)?;
+        self.write(merged, &current)
+    }
+
+    /// Replaces the whole document. The settings API merges so unknown keys in
+    /// a patch survive; the tree editor sends the complete document and may
+    /// delete keys, so it needs an exact write.
+    pub fn replace(&self, value: Value, expected: Option<&str>) -> Result<String, Conflict> {
+        if !value.is_object() { return Err(Conflict); }
+        let current = self.version();
+        if let Some(expected) = expected {
+            if let (Ok(e), Ok(v)) = (expected.parse::<u128>(), current.parse::<u128>()) {
+                if e != v { return Err(Conflict); }
+            }
+        }
+        self.write(value, &current)
+    }
+
+    fn write(&self, value: Value, current: &str) -> Result<String, Conflict> {
+        let bytes = serde_json::to_vec_pretty(&value).map_err(|_| Conflict)?;
         let tmp = self.path.with_extension("tmp");
         fs::write(&tmp, &bytes).map_err(|_| Conflict)?;
         set_owner_only(&tmp);
@@ -222,7 +240,7 @@ impl ConfigStore {
         // Always move the version forward, even for writes within one clock tick.
         let next = current.parse::<u128>().unwrap_or(0).saturating_add(1);
         let version = std::cmp::max(file_stamp(&self.path).parse::<u128>().unwrap_or(0), next).to_string();
-        *self.value.lock().unwrap() = merged;
+        *self.value.lock().unwrap() = value;
         *self.version.lock().unwrap() = version.clone();
         tracing::info!("settings saved");
         Ok(version)

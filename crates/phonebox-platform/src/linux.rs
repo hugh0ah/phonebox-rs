@@ -202,29 +202,59 @@ pub(super) async fn focus_process(pid: u32) -> bool {
 }
 
 pub(super) async fn media_state() -> MediaState {
-    let fmt = "{{player}}|{{title}}|{{artist}}|{{status}}|{{position}}|{{mpris:length}}";
+    let fmt = "{{player}}|{{title}}|{{artist}}|{{album}}|{{status}}|{{position}}|{{mpris:length}}|{{mpris:artUrl}}|{{shuffle}}";
     let text = cmd("playerctl", &["metadata", "--format", fmt]).await;
     let p: Vec<&str> = text.split('|').collect();
-    if p.len() < 6 || p[0].is_empty() { return MediaState::default(); }
+    if p.len() < 8 || p[0].is_empty() { return MediaState::default(); }
     MediaState {
         app: p[0].to_string(),
         title: p[1].to_string(),
         artist: p[2].to_string(),
-        playing: p[3] == "Playing",
-        pos_ms: p[4].parse().unwrap_or(0),
-        dur_ms: p[5].parse().unwrap_or(0) / 1000,
+        album: p[3].to_string(),
+        playing: p[4] == "Playing",
+        pos_ms: p[5].parse().unwrap_or(0),
+        dur_ms: p[6].parse().unwrap_or(0) / 1000,
+        art: !p[7].is_empty(),
+        art_url: p[7].to_string(),
+        art_mime: String::new(),
+        art_version: 0,
+        can_seek: true,
+        shuffle: p.get(8).map(|v| *v == "On" || *v == "true").unwrap_or(false),
+        source: "mpris".to_string(),
+        sampled_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
     }
 }
 
 pub(super) async fn media_control(action: MediaAction) -> bool {
+    if let MediaAction::Seek(ms) = action {
+        let seconds = format!("{:.3}", ms as f64 / 1000.0);
+        return Command::new("playerctl").args(["position", &seconds]).status().await.is_ok();
+    }
+    if let MediaAction::Shuffle(on) = action {
+        let value = if on { "on" } else { "off" };
+        return Command::new("playerctl").args(["shuffle", value]).status().await.is_ok();
+    }
     let arg = match action {
         MediaAction::PlayPause => "play-pause",
         MediaAction::Next => "next",
         MediaAction::Prev => "previous",
         MediaAction::Stop => "stop",
+        MediaAction::Seek(_) | MediaAction::Shuffle(_) => unreachable!(),
     };
     Command::new("playerctl").arg(arg).status().await.is_ok()
 }
+
+pub(super) async fn open_spotify() -> bool {
+    Command::new("spotify").spawn().is_ok()
+        || Command::new("gtk-launch").arg("spotify").spawn().is_ok()
+}
+
+pub(super) fn media_art_path() -> Option<std::path::PathBuf> { None }
+
+pub(super) fn start_watchers() {}
 
 pub(super) async fn run_deck_action(action: DeckAction) -> bool {
     match action {

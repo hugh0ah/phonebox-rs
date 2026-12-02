@@ -17,6 +17,8 @@ use phonebox_ai as ai;
 use phonebox_platform::{self as platform, DeckAction, MediaAction, ProcessInfo};
 use phonebox_security::{self as security, AgentCertificate, AGENT_VERSION};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
@@ -41,7 +43,10 @@ struct Args {
 struct AppState {
     config: Arc<ConfigStore>,
     cert: AgentCertificate,
-    usb_key: Arc<Mutex<Option<String>>>,
+    usb_keys: Arc<Mutex<HashMap<String, String>>>,
+    usb_unknown_key: Arc<AtomicBool>,
+    usb_opened: Arc<Mutex<HashSet<String>>>,
+    usb_awake: Arc<Mutex<HashSet<String>>>,
     devices: Arc<Mutex<Vec<Device>>>,
     pairing: Arc<Pairing>,
     pc_cache: Arc<Mutex<Value>>,
@@ -79,7 +84,12 @@ fn mime(path: &str) -> &'static str {
 fn file_response(bytes: &[u8], content_type: &str) -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, content_type)],
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+            (header::EXPIRES, "0"),
+        ],
         bytes.to_vec(),
     )
         .into_response()
@@ -150,8 +160,36 @@ async fn put_settings(
     }
 }
 
-async fn get_config(State(s): State<AppState>) -> Json<Value> {
-    Json(s.config.get())
+async fn get_config(State(s): State<AppState>) -> Response {
+    let version = s.config.version();
+    let mut response = Json(s.config.get()).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&version) {
+        response.headers_mut().insert("x-config-version", value);
+    }
+    response
+}
+
+/// Exact replacement used by the Control Deck tree editor: the payload is the
+/// complete document, so deleting a key here really deletes it.
+async fn put_config(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(value): Json<Value>,
+) -> Response {
+    if !value.is_object() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let expected = headers
+        .get("x-config-version")
+        .and_then(|v| v.to_str().ok());
+    match s.config.replace(value, expected) {
+        Ok(version) => Json(json!({ "version": version })).into_response(),
+        Err(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": phonebox_config::CONFLICT_MESSAGE })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_catalog() -> Response {
@@ -221,20 +259,27 @@ async fn pc_snapshot() -> Value {
     platform::system_snapshot().await.to_json()
 }
 
-async fn get_state(State(s): State<AppState>) -> Json<Value> {
+/// The full state frame the original agent sends from `/api/state` and from
+/// the live stream. The stream used to send only `pc`, which made the panel
+/// replace its whole state with a partial object (ping, media, rules… gone).
+fn state_body(s: &AppState, pc: Value) -> Value {
     let cfg = s.config.get();
-    Json(json!({
+    let media = platform::cached_media();
+    let audio = platform::cached_audio();
+    json!({
         "update": Value::Null,
         "ts": now_ms(),
         "host": std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_default(),
         "os": std::env::consts::OS,
         "cfgVersion": s.config.version(),
-        "pushVersion": now_ms(),
+        // No push store in the Rust agent yet. Null is stable: a number that
+        // differs from the panel's null makes it reload /api/push every second.
+        "pushVersion": Value::Null,
         "evSeq": 0,
         "events": [],
-        "pc": pc_snapshot().await,
-        "media": { "app": "", "title": "", "artist": "", "playing": false, "posMs": 0, "durMs": 0 },
-        "audio": { "volume": 0, "muted": false, "canControl": false },
+        "pc": pc,
+        "media": media.to_json(),
+        "audio": audio.to_json(),
         "ping": { "host": get_str(&cfg, "ping", "host", "1.1.1.1"), "ms": Value::Null, "avgMs": Value::Null, "lossPct": 0 },
         "rules": [],
         "rulesPaused": false,
@@ -243,24 +288,68 @@ async fn get_state(State(s): State<AppState>) -> Json<Value> {
         "toggles": [],
         "cycles": [],
         "phoneMic": { "active": false },
-    }))
+    })
+}
+
+async fn get_state(State(s): State<AppState>) -> Json<Value> {
+    let pc = pc_snapshot().await;
+    Json(state_body(&s, pc))
 }
 
 
 async fn get_work() -> Json<Value> {
+    let sessions = ai::sessions().await;
     Json(json!({
-        "sessions": ai::sessions().await,
-        "tree": ai::orchestration_tree().await,
+        "sessions": sessions,
+        "tree": ai::tree_from(&sessions),
         "github": []
     }))
 }
 
 async fn get_work_services() -> Json<Value> { Json(ai::services().await) }
 async fn get_work_tree() -> Json<Value> { Json(ai::orchestration_tree().await) }
+async fn get_work_limits() -> Json<Value> { Json(ai::limits().await) }
 
+/// Focus the terminal that owns a session. The panel knows the tool and the
+/// session id, not the PID, so the matching process is resolved here and
+/// `focus_process` walks up to its terminal window.
 async fn work_focus(Json(value): Json<Value>) -> StatusCode {
-    let pid = value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-    if pid > 0 && platform::focus_process(pid).await { StatusCode::NO_CONTENT } else { StatusCode::BAD_REQUEST }
+    let mut pid = value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let mut candidates: Vec<u32> = Vec::new();
+    if pid == 0 {
+        let tool = value
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let needle = match tool.as_str() {
+            "antigravity" | "agy" => "agy",
+            other => other,
+        };
+        if !needle.is_empty() {
+            let processes = platform::processes().await;
+            candidates = processes
+                .iter()
+                .filter(|p| {
+                    let name = p.name.to_ascii_lowercase();
+                    name.contains(needle) && !name.contains("runtime")
+                })
+                .map(|p| p.pid)
+                .collect();
+            pid = candidates.first().copied().unwrap_or(0);
+        }
+    }
+    if pid == 0 {
+        return StatusCode::NOT_FOUND;
+    }
+    // A tool can own several processes (Electron helpers, CLI, PTY). Try the
+    // one that resolves to a window instead of failing on the first match.
+    for candidate in std::iter::once(pid).chain(candidates.into_iter().filter(|p| *p != pid)) {
+        if platform::focus_process(candidate).await {
+            return StatusCode::NO_CONTENT;
+        }
+    }
+    StatusCode::NOT_FOUND
 }
 
 async fn stream(
@@ -268,16 +357,14 @@ async fn stream(
 ) -> Sse<
     impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
 > {
-    let cfg = s.config.clone();
+    tracing::info!("SSE client connected");
+    let state = s.clone();
     let cache = s.pc_cache.clone();
     let stream =
         tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(1)))
             .map(move |_| {
-                let body = json!({
-                    "ts": now_ms(),
-                    "cfgVersion": cfg.version(),
-                    "pc": cache.lock().unwrap().clone()
-                });
+                let pc = cache.lock().unwrap().clone();
+                let body = state_body(&state, pc);
                 Ok(axum::response::sse::Event::default()
                     .event("state")
                     .json_data(body)
@@ -296,24 +383,173 @@ async fn no_content() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn require_usb(key: Arc<Mutex<Option<String>>>, req: Request, next: Next) -> Response {
+async fn require_usb(
+    keys: Arc<Mutex<HashMap<String, String>>>,
+    unknown: Arc<AtomicBool>,
+    req: Request,
+    next: Next,
+) -> Response {
     let method = req.method().as_str();
     let path = req.uri().path().to_string();
     let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
     if !origin.is_empty() || !lan::allowed_over_usb(method, &path) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let expected = key.lock().unwrap().clone();
     let auth = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    if expected.as_deref().map(|e| lan::bearer(auth, e)).unwrap_or(false) {
+    let known = {
+        let keys = keys.lock().unwrap();
+        keys.values().any(|key| lan::bearer(auth, key))
+    };
+    if known {
         next.run(req).await
     } else {
+        // The app was reinstalled or its data was cleared: ask adb for the
+        // new key on the next USB round instead of dropping the phone.
+        unknown.store(true, Ordering::Relaxed);
         StatusCode::UNAUTHORIZED.into_response()
     }
 }
 
+async fn media_art() -> Response {
+    let Some(path) = platform::media_art_path() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if bytes.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mime = if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 async fn get_media() -> Json<Value> {
     Json(platform::media_state().await.to_json())
+}
+
+fn spotify_linked(cfg: &Value) -> bool {
+    let spotify = cfg.get("spotify");
+    let access = spotify.and_then(|s| s.get("accessToken")).and_then(Value::as_str).unwrap_or("");
+    let refresh = spotify.and_then(|s| s.get("refreshToken")).and_then(Value::as_str).unwrap_or("");
+    !access.is_empty() || !refresh.is_empty()
+}
+
+async fn spotify_media_fallback(
+    s: &AppState,
+    method: reqwest::Method,
+    path: &str,
+) -> bool {
+    let Some((status, _)) = spotify_request(s, method, path, None).await else {
+        return false;
+    };
+    (200..300).contains(&status)
+}
+
+async fn media_play_pause(State(s): State<AppState>) -> StatusCode {
+    let media = platform::cached_media();
+    if !media.title.is_empty() {
+        return if platform::media_control(MediaAction::PlayPause).await {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+    }
+    if spotify_media_fallback(&s, reqwest::Method::PUT, "/me/player/play").await {
+        return StatusCode::NO_CONTENT;
+    }
+    if platform::open_spotify().await {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+async fn media_next(State(s): State<AppState>) -> StatusCode {
+    if platform::cached_media().title.is_empty() {
+        if spotify_media_fallback(&s, reqwest::Method::POST, "/me/player/next").await {
+            return StatusCode::NO_CONTENT;
+        }
+    }
+    if platform::media_control(MediaAction::Next).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+async fn media_previous(State(s): State<AppState>) -> StatusCode {
+    if platform::cached_media().title.is_empty() {
+        if spotify_media_fallback(&s, reqwest::Method::POST, "/me/player/previous").await {
+            return StatusCode::NO_CONTENT;
+        }
+    }
+    if platform::media_control(MediaAction::Prev).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+async fn media_seek(State(s): State<AppState>, Json(value): Json<Value>) -> StatusCode {
+    let Some(ms) = value.get("positionMs").or_else(|| value.get("posMs")).and_then(Value::as_u64) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if platform::media_control(MediaAction::Seek(ms)).await {
+        return StatusCode::NO_CONTENT;
+    }
+    let path = format!("/me/player/seek?position_ms={ms}");
+    if spotify_media_fallback(&s, reqwest::Method::PUT, &path).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+async fn media_volume(Json(value): Json<Value>) -> Json<Value> {
+    let percent = value.get("volume").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if let Some(muted) = value.get("muted").and_then(Value::as_bool) {
+        platform::set_muted(muted).await;
+    } else {
+        platform::set_volume(percent).await;
+    }
+    // Give the helper one beat to settle before reading the level back.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    Json(platform::audio_state().await.to_json())
+}
+
+async fn media_shuffle(State(s): State<AppState>) -> Json<Value> {
+    let media = platform::cached_media();
+    let cfg = s.config.get();
+    let desired = !media.shuffle;
+    let helper_ok = platform::media_control(MediaAction::Shuffle(desired)).await;
+    let mut api_ok = false;
+    if spotify_linked(&cfg) {
+        let path = format!("/me/player/shuffle?state={desired}");
+        api_ok = spotify_media_fallback(&s, reqwest::Method::PUT, &path).await;
+    }
+    let mut patch = json!({});
+    patch["spotify"]["shuffle"] = json!(desired);
+    let _ = s.config.put(patch, None);
+    Json(json!({ "shuffle": desired, "helper": helper_ok, "spotify": api_ok }))
 }
 
 async fn get_volume() -> Json<Value> {
@@ -373,7 +609,15 @@ async fn run_shortcut(Path(id): Path<String>, State(s): State<AppState>) -> Stat
         .and_then(|a| a.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str())))
     else { return StatusCode::NOT_FOUND };
     let cmd = shortcut.get("cmd").and_then(Value::as_str).unwrap_or("");
-    let action = if cmd.starts_with("http") || cmd.starts_with("ms-settings:") {
+    if cmd == "builtin:mute" {
+        let muted = platform::cached_audio().muted;
+        return if platform::set_muted(!muted).await { StatusCode::NO_CONTENT } else { StatusCode::BAD_REQUEST };
+    }
+    let action = if cmd == "builtin:lock" {
+        DeckAction::Launch { cmd: "rundll32.exe".into(), args: vec!["user32.dll,LockWorkStation".into()] }
+    } else if cmd == "builtin:monitor-off" {
+        DeckAction::Keys { keys: "{ESC}".into() }
+    } else if cmd.starts_with("http") || cmd.starts_with("ms-settings:") {
         DeckAction::Url { url: cmd.to_string() }
     } else {
         DeckAction::Launch { cmd: cmd.to_string(), args: Vec::new() }
@@ -446,15 +690,125 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn spotify_token(cfg: &Value) -> Option<String> {
-    cfg.get("spotify").and_then(|s| s.get("accessToken")).and_then(Value::as_str).map(str::to_string)
+/// Access token with automatic PKCE refresh. Spotify access tokens live one
+/// hour; the panel may stay open for days, so the refresh token is the real
+/// credential and `tokenExpiresAt` avoids a failed call before every action.
+async fn spotify_request(
+    s: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Option<(u16, Value)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()?;
+    for attempt in 0..2 {
+        let cfg = s.config.get();
+        let spotify = cfg.get("spotify").cloned().unwrap_or_default();
+        let access = spotify.get("accessToken").and_then(Value::as_str).unwrap_or("").to_string();
+        let refresh = spotify.get("refreshToken").and_then(Value::as_str).unwrap_or("").to_string();
+        let client_id = spotify.get("clientId").and_then(Value::as_str).unwrap_or("").to_string();
+        let expires_at = spotify.get("tokenExpiresAt").and_then(Value::as_i64).unwrap_or(0);
+        let expired = expires_at > 0 && expires_at <= now_ms() + 20_000;
+        let mut token = access;
+        if attempt > 0 || expired || token.is_empty() {
+            if refresh.is_empty() || client_id.is_empty() {
+                if token.is_empty() {
+                    return None;
+                }
+            } else {
+                let res = client
+                    .post("https://accounts.spotify.com/api/token")
+                    .form(&[
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", refresh.as_str()),
+                        ("client_id", client_id.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .ok()?;
+                if !res.status().is_success() {
+                    return None;
+                }
+                let tokens = res.json::<Value>().await.ok()?;
+                token = tokens.get("access_token").and_then(Value::as_str)?.to_string();
+                let expires_in = tokens.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+                let new_refresh = tokens
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or(refresh.as_str())
+                    .to_string();
+                let mut patch = json!({});
+                patch["spotify"]["accessToken"] = json!(token);
+                patch["spotify"]["refreshToken"] = json!(new_refresh);
+                patch["spotify"]["tokenExpiresAt"] = json!(now_ms() + expires_in * 1000);
+                let _ = s.config.put(patch, None);
+            }
+        }
+        if token.is_empty() {
+            return None;
+        }
+        let mut request = client
+            .request(method.clone(), format!("https://api.spotify.com/v1{path}"))
+            .bearer_auth(token);
+        if let Some(body) = &body {
+            request = request.json(body);
+        }
+        let res = request.send().await.ok()?;
+        let status = res.status().as_u16();
+        if status == 401 && attempt == 0 {
+            continue;
+        }
+        let text = res.text().await.unwrap_or_default();
+        let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        return Some((status, value));
+    }
+    None
 }
 
-async fn spotify_api(token: &str, path: &str) -> Option<Value> {
-    reqwest::Client::new()
-        .get(format!("https://api.spotify.com/v1{path}"))
-        .bearer_auth(token)
-        .send().await.ok()?.json::<Value>().await.ok()
+async fn spotify_json(
+    s: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Json<Value> {
+    let linked = spotify_linked(&s.config.get());
+    match spotify_request(s, method, path, body).await {
+        Some((status, value)) if (200..300).contains(&status) => {
+            let mut value = value;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("linked".into(), json!(true));
+            }
+            Json(if value.is_object() { value } else { json!({ "linked": true, "data": value }) })
+        }
+        Some((status, value)) => Json(json!({
+            "linked": linked,
+            "error": format!("Spotify HTTP {status}"),
+            "details": value
+        })),
+        None => Json(json!({ "linked": linked, "error": "Spotify token unavailable" })),
+    }
+}
+
+fn parse_lrc(synced: &str) -> Vec<Value> {
+    let mut lines = Vec::new();
+    for line in synced.lines() {
+        let Some(rest) = line.strip_prefix('[') else { continue };
+        let Some((ts, text)) = rest.split_once(']') else { continue };
+        let parts: Vec<&str> = ts.split(':').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let min = parts[0].parse::<f64>().unwrap_or(0.0);
+        let sec = parts[1].parse::<f64>().unwrap_or(0.0);
+        lines.push(json!({
+            "timeMs": ((min * 60.0 + sec) * 1000.0) as u64,
+            "text": text.trim()
+        }));
+    }
+    lines.sort_by_key(|v| v.get("timeMs").and_then(Value::as_u64).unwrap_or(0));
+    lines
 }
 
 async fn get_lyrics(
@@ -466,118 +820,181 @@ async fn get_lyrics(
     if let Some(t) = q.get("title") { media.title = t.clone(); }
     let key = format!("{}|{}", media.artist.to_lowercase(), media.title.to_lowercase());
     if let Some(cached) = s.lyrics_cache.lock().unwrap().get(&key).cloned() {
+        let mut cached = cached;
+        if let Some(object) = cached.as_object_mut() {
+            object.insert("positionMs".into(), json!(media.pos_ms));
+            object.insert("durationMs".into(), json!(media.dur_ms));
+        }
         return Json(cached);
     }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(6)).build().ok();
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(7)).build().ok();
     let mut result = json!({
         "artist": media.artist, "title": media.title,
         "positionMs": media.pos_ms, "durationMs": media.dur_ms,
-        "lines": [], "plain": "", "synced": false, "source": "lrclib"
+        "lines": [], "plain": "", "synced": false, "source": "lrclib",
+        "updatedAt": now_ms()
     });
     if let (Some(client), false) = (client, key.trim().is_empty() || key == "|") {
+        let mut body: Option<Value> = None;
+        let mut query = vec![
+            ("artist", media.artist.as_str()),
+            ("track_name", media.title.as_str()),
+        ];
+        let duration = media.dur_ms / 1000;
+        let seconds = (duration > 10).then(|| duration.to_string());
+        if let Some(ref seconds) = seconds {
+            query.push(("duration", seconds.as_str()));
+        }
         if let Ok(res) = client
             .get("https://lrclib.net/api/get")
-            .query(&[("artist", &media.artist), ("track_name", &media.title)])
+            .query(&query)
             .header("User-Agent", format!("PhoneBox/{}", AGENT_VERSION))
             .send().await
         {
-            if let Ok(body) = res.json::<Value>().await {
-                let synced = body.get("syncedLyrics").and_then(Value::as_str).unwrap_or("");
-                let plain = body.get("plainLyrics").and_then(Value::as_str).unwrap_or("").to_string();
-                let mut lines = Vec::new();
-                for line in synced.lines() {
-                    if let Some(rest) = line.strip_prefix('[') {
-                        if let Some((ts, text)) = rest.split_once(']') {
-                            let parts: Vec<&str> = ts.split(':').collect();
-                            if parts.len() >= 2 {
-                                let min = parts[0].parse::<f64>().unwrap_or(0.0);
-                                let sec = parts[1].parse::<f64>().unwrap_or(0.0);
-                                lines.push(json!({ "timeMs": ((min * 60.0 + sec) * 1000.0) as u64, "text": text }));
-                            }
-                        }
-                    }
-                }
-                result = json!({
-                    "artist": media.artist, "title": media.title,
-                    "positionMs": media.pos_ms, "durationMs": media.dur_ms,
-                    "lines": lines, "plain": plain, "synced": !synced.is_empty(),
-                    "source": "lrclib"
-                });
+            if res.status().is_success() {
+                body = res.json::<Value>().await.ok();
             }
         }
+        if body.is_none() {
+            let search = format!("{} {}", media.artist, media.title);
+            if let Ok(res) = client
+                .get("https://lrclib.net/api/search")
+                .query(&[("q", search.as_str())])
+                .header("User-Agent", format!("PhoneBox/{}", AGENT_VERSION))
+                .send().await
+            {
+                if let Ok(items) = res.json::<Value>().await {
+                    body = items.as_array().and_then(|a| {
+                        a.iter()
+                            .find(|item| item.get("syncedLyrics").and_then(Value::as_str).map(|v| !v.is_empty()).unwrap_or(false))
+                            .or_else(|| a.first())
+                            .cloned()
+                    });
+                }
+            }
+        }
+        if let Some(body) = body {
+            let synced = body.get("syncedLyrics").and_then(Value::as_str).unwrap_or("");
+            let plain = body.get("plainLyrics").and_then(Value::as_str).unwrap_or("").to_string();
+            let instrumental = body.get("instrumental").and_then(Value::as_bool).unwrap_or(false);
+            result = json!({
+                "artist": media.artist, "title": media.title,
+                "positionMs": media.pos_ms, "durationMs": media.dur_ms,
+                "lines": parse_lrc(synced),
+                "plain": plain,
+                "synced": !synced.trim().is_empty(),
+                "instrumental": instrumental,
+                "source": "lrclib",
+                "updatedAt": now_ms()
+            });
+        }
+    }
+    if s.lyrics_cache.lock().unwrap().len() > 80 {
+        s.lyrics_cache.lock().unwrap().clear();
     }
     s.lyrics_cache.lock().unwrap().insert(key, result.clone());
     Json(result)
 }
 
-async fn spotify_shuffle(State(s): State<AppState>) -> Json<Value> {
+async fn spotify_status(State(s): State<AppState>) -> Json<Value> {
     let cfg = s.config.get();
-    let on = !cfg.get("spotify").and_then(|x| x.get("shuffle")).and_then(Value::as_bool).unwrap_or(false);
-    let mut patch = json!({});
-    patch["spotify"]["shuffle"] = json!(on);
-    let _ = s.config.put(patch, None);
-    if which_playerctl() {
-        let value = if on { "on" } else { "off" };
-        platform::run_command("playerctl", &["shuffle", value]).await;
-    }
-    Json(json!({ "shuffle": on }))
-}
-
-fn which_playerctl() -> bool {
-    std::env::var("PATH").ok().map(|p| std::env::split_paths(&p).any(|d| d.join("playerctl").is_file())).unwrap_or(false)
+    let spotify = cfg.get("spotify").cloned().unwrap_or_default();
+    let client_id = spotify.get("clientId").and_then(Value::as_str).unwrap_or("");
+    Json(json!({
+        "linked": spotify_linked(&cfg),
+        "configured": !client_id.is_empty(),
+        "clientId": client_id,
+        "expiresAt": spotify.get("tokenExpiresAt").cloned().unwrap_or(Value::Null),
+        "shuffle": spotify.get("shuffle").and_then(Value::as_bool).unwrap_or(false)
+    }))
 }
 
 async fn spotify_queue(State(s): State<AppState>) -> Json<Value> {
-    let cfg = s.config.get();
-    match spotify_token(&cfg) {
-        Some(token) => Json(spotify_api(&token, "/me/player/queue").await.unwrap_or(json!({ "linked": true, "items": [] }))),
-        None => Json(json!({ "linked": false, "items": [] })),
-    }
+    spotify_json(&s, reqwest::Method::GET, "/me/player/queue", None).await
 }
 
 async fn spotify_playlists(State(s): State<AppState>) -> Json<Value> {
-    let cfg = s.config.get();
-    match spotify_token(&cfg) {
-        Some(token) => Json(spotify_api(&token, "/me/playlists?limit=50").await.unwrap_or(json!({ "linked": true, "items": [] }))),
-        None => Json(json!({ "linked": false, "items": [] })),
+    spotify_json(&s, reqwest::Method::GET, "/me/playlists?limit=50", None).await
+}
+
+async fn spotify_play_track(State(s): State<AppState>, Json(value): Json<Value>) -> StatusCode {
+    let Some(uri) = value.get("uri").and_then(Value::as_str) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let body = json!({ "uris": [uri] });
+    match spotify_request(&s, reqwest::Method::PUT, "/me/player/play", Some(body)).await {
+        Some((status, _)) if (200..300).contains(&status) => StatusCode::NO_CONTENT,
+        Some(_) => StatusCode::BAD_GATEWAY,
+        None => StatusCode::FORBIDDEN,
     }
 }
 
 async fn spotify_play_playlist(State(s): State<AppState>, Json(value): Json<Value>) -> StatusCode {
-    let Some(uri) = value.get("uri").and_then(Value::as_str) else { return StatusCode::BAD_REQUEST };
-    let cfg = s.config.get();
-    let Some(token) = spotify_token(&cfg) else { return StatusCode::FORBIDDEN };
-    let client = reqwest::Client::new();
-    let res = client.put("https://api.spotify.com/v1/me/player/play")
-        .bearer_auth(token)
-        .json(&json!({ "context_uri": uri }))
-        .send().await;
-    if res.map(|r| r.status().is_success()).unwrap_or(false) { StatusCode::NO_CONTENT } else { StatusCode::BAD_GATEWAY }
+    let Some(uri) = value.get("uri").and_then(Value::as_str) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let body = json!({ "context_uri": uri });
+    match spotify_request(&s, reqwest::Method::PUT, "/me/player/play", Some(body)).await {
+        Some((status, _)) if (200..300).contains(&status) => StatusCode::NO_CONTENT,
+        Some(_) => StatusCode::BAD_GATEWAY,
+        None => StatusCode::FORBIDDEN,
+    }
+}
+
+fn html_page(title: &str, message: &str, ok: bool) -> Response {
+    let accent = if ok { "#4ade80" } else { "#f87171" };
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
+         <body style=\"margin:0;background:#0b0d12;color:#e6e8ee;font:15px/1.6 system-ui;display:grid;place-items:center;height:100vh\">\
+         <div style=\"max-width:520px;padding:32px;border:1px solid #232733;border-radius:16px;background:#11141c;text-align:center\">\
+         <div style=\"width:48px;height:48px;border-radius:14px;margin:0 auto 16px;background:{accent}22;color:{accent};display:grid;place-items:center;font-size:24px\">&#10003;</div>\
+         <h1 style=\"margin:0 0 8px;font-size:20px\">{title}</h1><p style=\"margin:0 0 24px;color:#98a0b3\">{message}</p>\
+         <a href=\"/\" style=\"display:inline-block;padding:10px 18px;border-radius:10px;background:#e6e8ee;color:#0b0d12;text-decoration:none;font-weight:600\">Volver al panel</a>\
+         </div></body>"
+    );
+    (
+        if ok { StatusCode::OK } else { StatusCode::BAD_GATEWAY },
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 async fn spotify_auth_start(State(s): State<AppState>) -> Json<Value> {
     let cfg = s.config.get();
-    let Some(client_id) = cfg.get("spotify").and_then(|x| x.get("clientId")).and_then(Value::as_str) else {
-        return Json(json!({ "error": "set spotify.clientId in settings first" }));
+    let Some(client_id) = cfg.get("spotify").and_then(|x| x.get("clientId")).and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return Json(json!({
+            "error": "Configura primero el Client ID de Spotify en Ajustes.",
+            "url": ""
+        }));
     };
     use sha2::{Digest, Sha256};
     let verifier = security::random_token(32);
     *s.spotify_verifier.lock().unwrap() = verifier.clone();
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
+    let scope = "user-read-playback-state%20user-modify-playback-state%20playlist-read-private%20playlist-read-collaborative%20user-read-currently-playing";
     let url = format!(
-        "https://accounts.spotify.com/authorize?response_type=code&client_id={}&scope=user-read-playback-state%20user-modify-playback-state%20playlist-read-private&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fapi%2Fmedia%2Fspotify%2Fcallback&code_challenge_method=S256&code_challenge={}&state=phonebox",
-        client_id, challenge
+        "https://accounts.spotify.com/authorize?response_type=code&client_id={}&scope={}&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fapi%2Fmedia%2Fspotify%2Fcallback&code_challenge_method=S256&code_challenge={}&state=phonebox",
+        client_id, scope, challenge
     );
-    Json(json!({ "url": url }))
+    Json(json!({ "url": url, "redirectUri": "http://127.0.0.1:8765/api/media/spotify/callback" }))
 }
 
 async fn spotify_callback(State(s): State<AppState>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
-    let Some(code) = q.get("code") else { return (StatusCode::BAD_REQUEST, "missing code").into_response() };
+    if let Some(error) = q.get("error") {
+        return html_page("No se pudo vincular Spotify", error, false);
+    }
+    let Some(code) = q.get("code") else {
+        return html_page("Falta el código", "Spotify no devolvió el parámetro code.", false);
+    };
     let cfg = s.config.get();
-    let Some(client_id) = cfg.get("spotify").and_then(|x| x.get("clientId")).and_then(Value::as_str) else {
-        return (StatusCode::BAD_REQUEST, "missing clientId").into_response();
+    let Some(client_id) = cfg.get("spotify").and_then(|x| x.get("clientId")).and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return html_page("Falta el Client ID", "Guarda tu Client ID de Spotify en el panel y vuelve a intentarlo.", false);
     };
     let verifier = s.spotify_verifier.lock().unwrap().clone();
+    if verifier.is_empty() {
+        return html_page("Sesión caducada", "Inicia de nuevo la vinculación desde el panel.", false);
+    }
     let client = reqwest::Client::new();
     let res = client.post("https://accounts.spotify.com/api/token")
         .form(&[
@@ -590,23 +1007,26 @@ async fn spotify_callback(State(s): State<AppState>, Query(q): Query<std::collec
     match res {
         Ok(r) if r.status().is_success() => {
             if let Ok(tokens) = r.json::<Value>().await {
+                let expires_in = tokens.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
                 let mut patch = json!({});
                 patch["spotify"]["accessToken"] = tokens.get("access_token").cloned().unwrap_or(json!(""));
                 patch["spotify"]["refreshToken"] = tokens.get("refresh_token").cloned().unwrap_or(json!(""));
+                patch["spotify"]["tokenExpiresAt"] = json!(now_ms() + expires_in * 1000);
                 let _ = s.config.put(patch, None);
-                return (StatusCode::OK, "Spotify vinculado; puedes cerrar esta ventana.").into_response();
+                *s.spotify_verifier.lock().unwrap() = String::new();
+                return html_page("Spotify vinculado", "La cola y las playlists ya están disponibles en la vista Música.", true);
             }
-            (StatusCode::BAD_GATEWAY, "token parse failed").into_response()
+            html_page("Respuesta inválida", "Spotify no devolvió los tokens esperados.", false)
         }
-        Ok(r) => (StatusCode::BAD_GATEWAY, format!("status {}", r.status())).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Ok(r) => html_page("Spotify rechazó el código", &format!("HTTP {}", r.status()), false),
+        Err(e) => html_page("Sin conexión con Spotify", &e.to_string(), false),
     }
 }
 
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/settings", get(get_settings).put(put_settings))
-        .route("/config", get(get_config))
+        .route("/config", get(get_config).put(put_config))
         .route("/catalog", get(get_catalog))
         .route("/info", get(get_info))
         .route("/phones", get(get_phones))
@@ -614,6 +1034,7 @@ fn api_routes() -> Router<AppState> {
         .route("/work", get(get_work))
         .route("/work/services", get(get_work_services))
         .route("/work/tree", get(get_work_tree))
+        .route("/work/limits", get(get_work_limits))
         .route("/work/focus", post(work_focus))
         .route("/lan", get(get_lan))
         .route("/stream", get(stream))
@@ -622,10 +1043,19 @@ fn api_routes() -> Router<AppState> {
         .route("/pair/claim", post(pair_claim))
         .route("/pair", get(pair_status))
         .route("/media", get(get_media))
+        .route("/media/art", get(media_art))
         .route("/media/lyrics", get(get_lyrics))
-        .route("/media/spotify/shuffle", post(spotify_shuffle))
+        .route("/media/play-pause", post(media_play_pause))
+        .route("/media/next", post(media_next))
+        .route("/media/previous", post(media_previous))
+        .route("/media/shuffle", post(media_shuffle))
+        .route("/media/seek", post(media_seek))
+        .route("/media/volume", post(media_volume))
+        .route("/media/spotify/status", get(spotify_status))
+        .route("/media/spotify/shuffle", post(media_shuffle))
         .route("/media/spotify/queue", get(spotify_queue))
         .route("/media/spotify/playlists", get(spotify_playlists))
+        .route("/media/spotify/play-track", post(spotify_play_track))
         .route("/media/spotify/play-playlist", post(spotify_play_playlist))
         .route("/media/spotify/auth/start", get(spotify_auth_start))
         .route("/media/spotify/callback", get(spotify_callback))
@@ -681,42 +1111,155 @@ fn local_router() -> Router<AppState> {
         .merge(api_router())
 }
 
-fn phone_router(key: Arc<Mutex<Option<String>>>) -> Router<AppState> {
+fn phone_router(
+    keys: Arc<Mutex<HashMap<String, String>>>,
+    unknown: Arc<AtomicBool>,
+) -> Router<AppState> {
     Router::new()
         .route("/favicon.ico", get(favicon))
         .route("/panel/*name", get(panel))
         .merge(api_router())
         .layer(middleware::from_fn(move |req, next| {
-            let key = key.clone();
-            async move { require_usb(key, req, next).await }
+            let keys = keys.clone();
+            let unknown = unknown.clone();
+            async move { require_usb(keys, unknown, req, next).await }
         }))
 }
 
 async fn usb_loop(state: AppState, usb_port: u16) {
-    let mut opened = false;
+    let mut empty_polls = 0u32;
+    // Android API level per phone, asked once; and the transport id on which
+    // the reverse rule was last set on Android 5/6 (see below).
+    let mut sdks: HashMap<String, u32> = HashMap::new();
+    let mut legacy_rules: HashMap<String, Option<u32>> = HashMap::new();
     loop {
-        let devices = adb::devices().await;
-        *state.devices.lock().unwrap() = devices.clone();
-        if let Some(d) = devices.first() {
-            let serial = &d.serial;
-            adb::ensure_reverse(serial, 8765, usb_port).await;
-            let owns_provider = adb::dumpsys_package(serial).await.contains(adb::APK_PACKAGE);
-            if owns_provider {
-            if let Some(key) = adb::read_usb_key(serial).await {
-                *state.usb_key.lock().unwrap() = Some(key);
-                adb::pin_certificate(serial, &state.cert.fingerprint).await;
-            }
-            }
-            if adb::is_installed(serial).await {
-                if !opened {
-                    adb::wake_and_open(serial).await;
-                    opened = true;
+        match adb::try_devices().await {
+            Ok(devices) => {
+                if devices.is_empty() {
+                    empty_polls += 1;
+                    // adb answered and nothing is attached: a phone plugged
+                    // back in must be woken and opened again. Keys stay for
+                    // one more answer (the adb server may still be
+                    // re-enumerating), but the wake state does not wait.
+                    state.usb_opened.lock().unwrap().clear();
+                    state.usb_awake.lock().unwrap().clear();
+                } else {
+                    empty_polls = 0;
                 }
-                adb::keep_awake(serial, true).await;
+                // One failed `adb devices` must not wipe the key and turn
+                // the phone's next request into a 401. Only a successful
+                // list that stays empty for two rounds forgets the phone.
+                if !devices.is_empty() || empty_polls >= 2 {
+                    *state.devices.lock().unwrap() = devices.clone();
+                    let serials: HashSet<&str> =
+                        devices.iter().map(|device| device.serial.as_str()).collect();
+                    state
+                        .usb_keys
+                        .lock()
+                        .unwrap()
+                        .retain(|serial, _| serials.contains(serial.as_str()));
+                    state
+                        .usb_opened
+                        .lock()
+                        .unwrap()
+                        .retain(|serial| serials.contains(serial.as_str()));
+                    state
+                        .usb_awake
+                        .lock()
+                        .unwrap()
+                        .retain(|serial| serials.contains(serial.as_str()));
+                    sdks.retain(|serial, _| serials.contains(serial.as_str()));
+                    legacy_rules.retain(|serial, _| serials.contains(serial.as_str()));
+                }
+
+                // A request arrived with a key we do not know (the app was
+                // reinstalled, its data cleared): read it again this round.
+                // Asked only when adb answered, so a failed round keeps the
+                // request for the next one instead of swallowing it.
+                let refresh_keys = state.usb_unknown_key.swap(false, Ordering::Relaxed);
+                for device in &devices {
+                    let serial = device.serial.as_str();
+                    let installed = adb::is_installed(serial).await;
+                    if !installed {
+                        // Do not forget the key here: is_installed() also
+                        // returns false when adb itself hiccups.
+                        tracing::debug!("{serial}: PhoneBox app not installed");
+                        continue;
+                    }
+
+                    let sdk = match sdks.get(serial).copied() {
+                        Some(sdk) => Some(sdk),
+                        None => adb::sdk_level(serial).await.map(|sdk| {
+                            sdks.insert(serial.to_string(), sdk);
+                            sdk
+                        }),
+                    };
+                    let Some(sdk) = sdk else {
+                        tracing::debug!("{serial}: could not read the Android version");
+                        continue;
+                    };
+                    let reverse_ready = if sdk <= 23 {
+                        // adbd on Android 5/6 answers "reverse --list" with a
+                        // protocol fault and adb re-attaches the phone, so
+                        // remember the rule and only set it again when the
+                        // connection (its transport id) changes.
+                        let transport = device.transport_id;
+                        if legacy_rules.get(serial) == Some(&transport) {
+                            true
+                        } else if adb::add_reverse(serial, 8765, usb_port).await {
+                            legacy_rules.insert(serial.to_string(), transport);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        adb::ensure_reverse(serial, 8765, usb_port).await
+                    };
+                    if !reverse_ready {
+                        tracing::debug!("{serial}: adb reverse is not ready yet");
+                        continue;
+                    }
+
+                    let has_key = state.usb_keys.lock().unwrap().contains_key(serial);
+                    if !has_key || refresh_keys {
+                        let dump = adb::dumpsys_package(serial).await;
+                        if dump.contains(adb::APK_PACKAGE) {
+                            if let Some(key) = adb::read_usb_key(serial).await {
+                                adb::pin_certificate(serial, &state.cert.fingerprint).await;
+                                state
+                                    .usb_keys
+                                    .lock()
+                                    .unwrap()
+                                    .insert(serial.to_string(), key);
+                                tracing::info!("{serial}: USB key loaded");
+                            } else {
+                                tracing::warn!("{serial}: could not read the app's USB key");
+                            }
+                        } else {
+                            tracing::warn!(
+                                "{serial}: the PhoneBox app's key provider was not found"
+                            );
+                        }
+                    }
+
+                    let first_wake = state.usb_opened.lock().unwrap().insert(serial.to_string());
+                    if first_wake {
+                        adb::wake_and_open(serial).await;
+                    }
+                    let first_keep_awake =
+                        state.usb_awake.lock().unwrap().insert(serial.to_string());
+                    if first_keep_awake {
+                        adb::keep_awake(serial, true).await;
+                    }
+                    tracing::info!("{serial}: USB ready");
+                }
             }
-        } else {
-            opened = false;
-            state.usb_key.lock().unwrap().take();
+            Err(error) => {
+                // Keep the previous device list and keys: the phone is
+                // still attached, adb just could not answer this round.
+                empty_polls = 0;
+                tracing::debug!("adb devices failed: {error}");
+            }
         }
         sleep(Duration::from_secs(4)).await;
     }
@@ -780,19 +1323,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| listener.local_addr().unwrap().port());
     drop(listener);
 
+    // Prime the snapshot before the first stream frame: the panel then shows
+    // the GPU from the very first second instead of "No GPU data".
+    let initial_pc = platform::system_snapshot().await.to_json();
     let state = AppState {
         config: config.clone(),
         cert: cert.clone(),
-        usb_key: Arc::new(Mutex::new(None)),
+        usb_keys: Arc::new(Mutex::new(HashMap::new())),
+        usb_unknown_key: Arc::new(AtomicBool::new(false)),
+        usb_opened: Arc::new(Mutex::new(HashSet::new())),
+        usb_awake: Arc::new(Mutex::new(HashSet::new())),
         devices: Arc::new(Mutex::new(Vec::new())),
         pairing,
-        pc_cache: Arc::new(Mutex::new(json!({}))),
+        pc_cache: Arc::new(Mutex::new(initial_pc)),
         lyrics_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         spotify_verifier: Arc::new(Mutex::new(String::new())),
         adb_path,
     };
 
     tokio::spawn(usb_loop(state.clone(), usb_port));
+    platform::start_watchers();
     {
         let cache = state.pc_cache.clone();
         tokio::spawn(async move {
@@ -819,7 +1369,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cert.key_pem.clone().into_bytes(),
     )
     .await?;
-    let phone = phone_router(state.usb_key.clone()).with_state(state.clone());
+    let phone = phone_router(
+        state.usb_keys.clone(),
+        state.usb_unknown_key.clone(),
+    )
+    .with_state(state.clone());
 
     if lan_config.enabled {
         let lan_addr = std::net::SocketAddr::from(([0, 0, 0, 0], lan_config.port));

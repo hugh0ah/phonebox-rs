@@ -9,7 +9,8 @@ if (-not (Test-Path $src)) { throw "Build first: cargo build --release --workspa
 
 Get-Process -Name PhoneBoxAgent -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 2
-Copy-Item $src "$dst.old" -Force
+# Keep the binary that was deployed until now (not the one being installed).
+if (Test-Path $dst) { Copy-Item $dst "$dst.old" -Force }
 Copy-Item $src $dst -Force
 
 Start-Process -FilePath $dst -ArgumentList @('--config', $cfg, '--port', '8765') -WindowStyle Hidden
