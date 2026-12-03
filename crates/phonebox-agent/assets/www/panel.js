@@ -1094,9 +1094,11 @@
     state.lastConfigLoad = Date.now();
     try {
       const { body, headers } = await api('/api/config');
-      state.config = body || {};
+      // Wire shape: { version, config }. Older agents returned the bare
+      // config, so keep that fallback while the phone and desktop share it.
+      state.config = body?.config || body || {};
       state.configDraft = clone(state.config);
-      state.configVersion = headers.get('x-config-version') || '';
+      state.configVersion = body?.version || headers.get('x-config-version') || '';
       state.configDirty = false;
       renderConfig();
       renderShortcuts();

@@ -136,13 +136,37 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
     list
 }
 
+/// Attached transports adb cannot talk to yet (`offline`, `unauthorized`).
+/// They keep their key: the phone is still plugged in, adbd just detached.
+pub fn parse_pending_devices(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            (parts.len() >= 2 && (parts[1] == "offline" || parts[1] == "unauthorized"))
+                .then(|| parts[0].to_string())
+        })
+        .collect()
+}
+
 /// `adb devices -l`, keeping the difference between "no phone attached"
 /// (`Ok(vec![])`) and "adb could not answer" (`Err`). The caller must not
 /// drop the USB key on the latter: a transient adb failure would otherwise
 /// turn into a 401 and the phone would look disconnected.
 pub async fn try_devices() -> Result<Vec<Device>, String> {
+    Ok(try_devices_report().await?.0)
+}
+
+/// The same listing plus the serials stuck in `offline`/`unauthorized`, so the
+/// USB loop can try to revive them instead of treating them as unplugged.
+pub async fn try_devices_report() -> Result<(Vec<Device>, Vec<String>), String> {
     let text = run_checked(&["devices", "-l"]).await?;
-    Ok(parse_devices(&text))
+    Ok((parse_devices(&text), parse_pending_devices(&text)))
+}
+
+/// Asks adb to re-attach every offline transport. Safe to repeat: adb ignores
+/// a reconnect when nothing is offline.
+pub async fn reconnect_offline() -> bool {
+    run_checked(&["reconnect", "offline"]).await.is_ok()
 }
 
 /// The Android API level, asked once per connection: adbd on Android 5 and 6
@@ -335,5 +359,15 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].transport_id, None);
         assert_eq!(list[0].model, "");
+    }
+
+    #[test]
+    fn pending_parser_reports_offline_and_unauthorized_transports() {
+        let text = "List of devices attached\n\
+                    HYF0218C28000715\toffline transport_id:1\n\
+                    R58M99999\tunauthorized usb:1-2\n\
+                    R58M12345\tdevice transport_id:3\n";
+        let pending = parse_pending_devices(text);
+        assert_eq!(pending, vec!["HYF0218C28000715", "R58M99999"]);
     }
 }

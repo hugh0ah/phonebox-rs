@@ -161,6 +161,9 @@ impl MediaState {
             "album": self.album, "playing": self.playing,
             "posMs": self.pos_ms, "durMs": self.dur_ms,
             "art": self.art, "artMime": self.art_mime,
+            // The phone's media widget keys its art cache on an integer id and
+            // fetches /api/art?id=…; the desktop panel uses art/artUrl instead.
+            "artId": if self.art { self.art_version.max(1) as i64 } else { 0 },
             "artUrl": self.art_url,
             "artVersion": self.art_version, "canSeek": self.can_seek,
             "shuffle": self.shuffle, "source": self.source,

@@ -162,7 +162,14 @@ async fn put_settings(
 
 async fn get_config(State(s): State<AppState>) -> Response {
     let version = s.config.version();
-    let mut response = Json(s.config.get()).into_response();
+    // The phone panel (assets/www/main.js) expects the original agent's
+    // envelope: `{ version, config }`. The desktop control center reads
+    // `body.config` too, so both surfaces share one shape.
+    let mut response = Json(json!({
+        "version": version,
+        "config": s.config.get(),
+    }))
+    .into_response();
     if let Ok(value) = axum::http::HeaderValue::from_str(&version) {
         response.headers_mut().insert("x-config-version", value);
     }
@@ -299,11 +306,102 @@ async fn get_state(State(s): State<AppState>) -> Json<Value> {
 
 async fn get_work() -> Json<Value> {
     let sessions = ai::sessions().await;
+    // The phone's GitHub widget indexes `reviewRequests.length` straight away, so
+    // an empty array here is not a valid empty state: it has to be the object the
+    // original agent sent, with empty lists (the Rust port has no GitHub monitor).
     Json(json!({
         "sessions": sessions,
         "tree": ai::tree_from(&sessions),
-        "github": []
+        "github": {
+            "user": Value::Null,
+            "notifications": 0,
+            "reviewRequests": [],
+            "myPrs": []
+        }
     }))
+}
+
+/// The phone's AI quotas page reads the original agent's `/api/quotas`
+/// (`{providers, overview}`). The Rust agent only samples local context, so each
+/// provider becomes one "Context" limit; an installed tool with no telemetry
+/// still gets its card with an explanation instead of a blank page.
+async fn get_quotas() -> Json<Value> {
+    let limits = ai::limits().await;
+    let updated_at = limits.get("updatedAt").cloned().unwrap_or(Value::Null);
+    let services = limits
+        .get("services")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let providers: Vec<Value> = services
+        .iter()
+        .filter(|service| {
+            service.get("installed").and_then(Value::as_bool).unwrap_or(false)
+                || service.get("active").and_then(Value::as_bool).unwrap_or(false)
+        })
+        .map(|service| {
+            let context = service.get("contextPct").and_then(Value::as_f64).unwrap_or(-1.0);
+            let mut limits = Vec::new();
+            if context >= 0.0 {
+                let severity = if context >= 90.0 {
+                    "critical"
+                } else if context >= 75.0 {
+                    "warning"
+                } else {
+                    "ok"
+                };
+                limits.push(json!({
+                    "label": "Contexto",
+                    "percent": (context * 10.0).round() / 10.0,
+                    "resetsAt": Value::Null,
+                    "windowSec": Value::Null,
+                    "severity": severity,
+                    "resetDescription": Value::Null,
+                }));
+            }
+            let missing = service.get("installed").and_then(Value::as_bool) == Some(false);
+            json!({
+                "id": service.get("id").cloned().unwrap_or(Value::Null),
+                "name": service.get("name").cloned().unwrap_or(Value::Null),
+                "plan": service.get("plan").cloned().unwrap_or(Value::Null),
+                "limits": limits,
+                "extra": service.get("detail").cloned().unwrap_or(Value::Null),
+                "updatedAt": updated_at,
+                "error": if missing { json!("No instalado") } else { Value::Null },
+                "source": service.get("source").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    Json(json!({ "providers": providers, "overview": Value::Null }))
+}
+
+/// The approval prompts live in the C# agent's store; the Rust port has none,
+/// but the phone polls this every few seconds and logs a 404 each time.
+async fn get_approvals() -> Json<Value> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Json(json!({ "items": [], "now": now }))
+}
+
+/// Calendar widget expects `/api/calendar` with `{ events: [...], updatedAt }`.
+async fn get_calendar() -> Json<Value> {
+    Json(json!({ "events": [], "updatedAt": null }))
+}
+
+/// LlamaSwap widget expects `/api/llamaswap` with `{ connected, error }`.
+async fn get_llamaswap() -> Json<Value> {
+    Json(json!({ "connected": false, "error": "unreachable" }))
+}
+
+/// Push widget expects `/api/push` with `{ version, items }`.
+async fn get_push() -> Json<Value> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Json(json!({ "version": 0, "items": {}, "now": now }))
 }
 
 async fn get_work_services() -> Json<Value> { Json(ai::services().await) }
@@ -509,8 +607,24 @@ async fn media_previous(State(s): State<AppState>) -> StatusCode {
     }
 }
 
-async fn media_seek(State(s): State<AppState>, Json(value): Json<Value>) -> StatusCode {
-    let Some(ms) = value.get("positionMs").or_else(|| value.get("posMs")).and_then(Value::as_u64) else {
+/// Seeks with either the desktop panel's JSON body (`{positionMs}`) or the
+/// phone panel's query string (`?ms=`). The phone sends no body at all.
+async fn media_seek(
+    State(s): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> StatusCode {
+    let from_body = body.as_ref().and_then(|Json(value)| {
+        value
+            .get("positionMs")
+            .or_else(|| value.get("posMs"))
+            .and_then(Value::as_u64)
+    });
+    let from_query = q
+        .get("ms")
+        .or_else(|| q.get("positionMs"))
+        .and_then(|value| value.parse::<u64>().ok());
+    let Some(ms) = from_body.or(from_query) else {
         return StatusCode::BAD_REQUEST;
     };
     if platform::media_control(MediaAction::Seek(ms)).await {
@@ -532,6 +646,31 @@ async fn media_volume(Json(value): Json<Value>) -> Json<Value> {
         platform::set_volume(percent).await;
     }
     // Give the helper one beat to settle before reading the level back.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    Json(platform::audio_state().await.to_json())
+}
+
+/// The phone panel posts `?level=`, `?op=mute`, `?op=up` and `?op=down`.
+async fn volume_query(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    match q.get("op").map(String::as_str) {
+        Some("mute") => {
+            let muted = !platform::cached_audio().muted;
+            platform::set_muted(muted).await;
+        }
+        Some("up") => {
+            let level = platform::cached_audio().volume.saturating_add(5).min(100);
+            platform::set_volume(level).await;
+        }
+        Some("down") => {
+            let level = platform::cached_audio().volume.saturating_sub(5);
+            platform::set_volume(level).await;
+        }
+        _ => {
+            if let Some(level) = q.get("level").and_then(|v| v.parse::<u32>().ok()) {
+                platform::set_volume(level.min(100)).await;
+            }
+        }
+    }
     tokio::time::sleep(Duration::from_millis(80)).await;
     Json(platform::audio_state().await.to_json())
 }
@@ -567,9 +706,116 @@ async fn put_volume(Json(value): Json<Value>) -> Json<Value> {
     Json(platform::audio_state().await.to_json())
 }
 
-async fn get_procs() -> Json<Value> {
-    let list: Vec<Value> = platform::processes().await.iter().map(ProcessInfo::to_json).collect();
-    Json(json!({ "processes": list }))
+/// The phone's Processes widget groups by executable name and expects
+/// `{ total, groupCount, groups: [{name,title,count,cpu,memMb,locked}] }`.
+/// The desktop control center keeps using `/api/processes` (per-process).
+async fn get_procs(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let top = q
+        .get("top")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(40)
+        .clamp(1, 200);
+    let list = platform::processes().await;
+    let total = list.len();
+    let mut grouped: HashMap<String, (u32, f64, f64)> = HashMap::new();
+    for process in &list {
+        let entry = grouped.entry(process.name.clone()).or_insert((0, 0.0, 0.0));
+        entry.0 += 1;
+        entry.1 += process.cpu;
+        entry.2 += process.mem_mb;
+    }
+    let mut groups: Vec<Value> = grouped
+        .into_iter()
+        .map(|(name, (count, cpu, mem))| {
+            json!({
+                "name": name,
+                "title": name,
+                "count": count,
+                "cpu": (cpu * 10.0).round() / 10.0,
+                "memMb": (mem * 10.0).round() / 10.0,
+                "locked": false,
+                "hasIcon": false,
+            })
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        let cpu = |value: &Value| value["cpu"].as_f64().unwrap_or(0.0);
+        let mem = |value: &Value| value["memMb"].as_f64().unwrap_or(0.0);
+        cpu(b)
+            .partial_cmp(&cpu(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                mem(b)
+                    .partial_cmp(&mem(a))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    let group_count = groups.len();
+    Json(json!({
+        "total": total,
+        "groupCount": group_count,
+        "groups": groups.into_iter().take(top).collect::<Vec<_>>(),
+    }))
+}
+
+async fn procs_detail(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let name = q.get("name").cloned().unwrap_or_default();
+    let list = platform::processes().await;
+    let instances: Vec<Value> = list
+        .iter()
+        .filter(|process| process.name.eq_ignore_ascii_case(&name))
+        .map(|process| {
+            json!({
+                "pid": process.pid,
+                "cpu": (process.cpu * 10.0).round() / 10.0,
+                "memMb": (process.mem_mb * 10.0).round() / 10.0,
+                "startedAt": Value::Null,
+                "session": Value::Null,
+                "window": process.name,
+                "args": Value::Null,
+                "locked": false,
+            })
+        })
+        .collect();
+    Json(json!({
+        "name": name,
+        "title": name,
+        "locked": false,
+        "instances": instances,
+    }))
+}
+
+/// `POST /api/procs/kill?pid=…` (one instance) or `?name=…` (every instance),
+/// the two forms the phone's process sheet sends.
+async fn procs_kill(Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Some(pid) = q.get("pid").and_then(|value| value.parse::<u32>().ok()) {
+        return if platform::kill_process(pid).await {
+            Json(json!({ "killed": 1, "failed": 0 })).into_response()
+        } else {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "no se pudo terminar el proceso" })),
+            )
+                .into_response()
+        };
+    }
+    let Some(name) = q.get("name").filter(|name| !name.trim().is_empty()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let list = platform::processes().await;
+    let mut killed = 0u32;
+    let mut failed = 0u32;
+    for process in list
+        .iter()
+        .filter(|process| process.name.eq_ignore_ascii_case(name))
+    {
+        if platform::kill_process(process.pid).await {
+            killed += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    Json(json!({ "killed": killed, "failed": failed })).into_response()
 }
 
 async fn kill_proc(Path(pid): Path<u32>) -> StatusCode {
@@ -1244,6 +1490,11 @@ fn api_routes() -> Router<AppState> {
         .route("/phones", get(get_phones))
         .route("/state", get(get_state))
         .route("/work", get(get_work))
+        .route("/quotas", get(get_quotas))
+        .route("/approvals", get(get_approvals))
+        .route("/calendar", get(get_calendar))
+        .route("/llamaswap", get(get_llamaswap))
+        .route("/push", get(get_push))
         .route("/work/services", get(get_work_services))
         .route("/work/tree", get(get_work_tree))
         .route("/work/limits", get(get_work_limits))
@@ -1256,10 +1507,15 @@ fn api_routes() -> Router<AppState> {
         .route("/pair", get(pair_status))
         .route("/media", get(get_media))
         .route("/media/art", get(media_art))
+        // The phone asks for cover art and lyrics at these shorter paths.
+        .route("/art", get(media_art))
+        .route("/lyrics", get(get_lyrics))
         .route("/media/lyrics", get(get_lyrics))
         .route("/media/play-pause", post(media_play_pause))
+        .route("/media/playpause", post(media_play_pause))
         .route("/media/next", post(media_next))
         .route("/media/previous", post(media_previous))
+        .route("/media/prev", post(media_previous))
         .route("/media/shuffle", post(media_shuffle))
         .route("/media/seek", post(media_seek))
         .route("/media/volume", post(media_volume))
@@ -1271,8 +1527,10 @@ fn api_routes() -> Router<AppState> {
         .route("/media/spotify/play-playlist", post(spotify_play_playlist))
         .route("/media/spotify/auth/start", get(spotify_auth_start))
         .route("/media/spotify/callback", get(spotify_callback))
-        .route("/volume", get(get_volume).put(put_volume))
+        .route("/volume", get(get_volume).put(put_volume).post(volume_query))
         .route("/procs", get(get_procs))
+        .route("/procs/detail", get(procs_detail))
+        .route("/procs/kill", post(procs_kill))
         .route("/procs/:pid", axum::routing::delete(kill_proc))
         .route("/profiles", get(get_profiles))
         .route("/profiles/apply", post(apply_profile))
@@ -1346,14 +1604,28 @@ fn phone_router(
 
 async fn usb_loop(state: AppState, usb_port: u16) {
     let mut empty_polls = 0u32;
+    let mut offline_polls = 0u32;
     // Android API level per phone, asked once; and the transport id on which
     // the reverse rule was last set on Android 5/6 (see below).
     let mut sdks: HashMap<String, u32> = HashMap::new();
     let mut legacy_rules: HashMap<String, Option<u32>> = HashMap::new();
     loop {
-        match adb::try_devices().await {
-            Ok(devices) => {
-                if devices.is_empty() {
+        match adb::try_devices_report().await {
+            Ok((devices, pending)) => {
+                if !pending.is_empty() {
+                    // The cable is still in: adbd dropped the transport
+                    // ("offline"/"unauthorized"). Keep the key and ask adb to
+                    // re-attach it every few rounds instead of treating the
+                    // phone as unplugged until someone reseats the cable.
+                    offline_polls = offline_polls.saturating_add(1);
+                    if offline_polls % 3 == 1 {
+                        adb::reconnect_offline().await;
+                    }
+                    empty_polls = 0;
+                    state.usb_opened.lock().unwrap().clear();
+                    state.usb_awake.lock().unwrap().clear();
+                } else if devices.is_empty() {
+                    offline_polls = 0;
                     empty_polls += 1;
                     // adb answered and nothing is attached: a phone plugged
                     // back in must be woken and opened again. Keys stay for
@@ -1362,12 +1634,16 @@ async fn usb_loop(state: AppState, usb_port: u16) {
                     state.usb_opened.lock().unwrap().clear();
                     state.usb_awake.lock().unwrap().clear();
                 } else {
+                    offline_polls = 0;
                     empty_polls = 0;
                 }
                 // One failed `adb devices` must not wipe the key and turn
-                // the phone's next request into a 401. Only a successful
-                // list that stays empty for two rounds forgets the phone.
-                if !devices.is_empty() || empty_polls >= 2 {
+                // the phone's next request into a 401. A phone that is still
+                // plugged in also keeps it while adb re-enumerates: the key is
+                // only a random secret, and a reinstalled app is picked up by
+                // the unknown-key refresh below. So keys are never dropped
+                // just because a poll answered empty.
+                if !devices.is_empty() {
                     *state.devices.lock().unwrap() = devices.clone();
                     let serials: HashSet<&str> =
                         devices.iter().map(|device| device.serial.as_str()).collect();
@@ -1388,6 +1664,10 @@ async fn usb_loop(state: AppState, usb_port: u16) {
                         .retain(|serial| serials.contains(serial.as_str()));
                     sdks.retain(|serial, _| serials.contains(serial.as_str()));
                     legacy_rules.retain(|serial, _| serials.contains(serial.as_str()));
+                } else if empty_polls >= 2 {
+                    // Report the phone as gone, but keep its key: the next
+                    // poll may well see it again after adb re-enumerates.
+                    *state.devices.lock().unwrap() = Vec::new();
                 }
 
                 // A request arrived with a key we do not know (the app was
