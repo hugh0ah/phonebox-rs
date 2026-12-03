@@ -260,7 +260,12 @@ Get-Process | Sort-Object CPU -Descending | Select-Object -First 60 Id,ProcessNa
 }
 
 pub(super) async fn kill_process(pid: u32) -> bool {
-    ps(&format!("Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue; if ($?) {{ 'ok' }}")).await == "ok"
+    // Confirm by PID instead of `$?`: Stop-Process can report failure when the
+    // target exits between the lookup and the kill, even though it is gone.
+    let script = format!(
+        "Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 120; if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'fail' }} else {{ 'ok' }}"
+    );
+    ps(&script).await == "ok"
 }
 
 fn has(program: &str) -> bool {
@@ -288,6 +293,73 @@ async fn keybd(vk: u8, times: u32) -> bool {
         "Add-Type -Namespace W -Name K -MemberDefinition '[DllImport(\"user32.dll\")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);'; 1..{times} | ForEach-Object {{ [W.K]::keybd_event({vk},0,0,[UIntPtr]::Zero); [W.K]::keybd_event({vk},0,2,[UIntPtr]::Zero) }}; 'ok'"
     );
     ps(&script).await == "ok"
+}
+
+pub(super) async fn lock_workstation() -> bool {
+    Command::new("rundll32.exe")
+        .arg("user32.dll,LockWorkStation")
+        .spawn()
+        .is_ok()
+}
+
+pub(super) async fn display_off() -> bool {
+    let script = r#"
+Add-Type -Namespace W -Name D -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);'
+[W.D]::SendMessage([IntPtr]0xffff, 0x0112, [IntPtr]0xF170, [IntPtr]2) | Out-Null
+'ok'
+"#;
+    ps(script).await == "ok"
+}
+
+pub(super) async fn sleep_pc() -> bool {
+    // SetSuspendState(0, 1, 0): sleep (or hibernate if the OS has it enabled).
+    Command::new("rundll32.exe")
+        .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+        .spawn()
+        .is_ok()
+}
+
+fn power_plan_guid(plan: &str) -> Option<String> {
+    match plan.trim().to_ascii_lowercase().as_str() {
+        "high" | "performance" | "alto" | "alto rendimiento" => {
+            Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into())
+        }
+        "balanced" | "equilibrado" => Some("381b4222-f694-41f0-9685-ff5bb260df2e".into()),
+        "saver" | "power-saver" | "powersave" | "ahorro" | "economico" => {
+            Some("a1841308-3541-4fab-bc81-f71556f20b4a".into())
+        }
+        // A user may paste a custom plan GUID in config.json.
+        other if other.len() == 36 && other.chars().filter(|c| *c == '-').count() == 4 => {
+            Some(other.to_string())
+        }
+        _ => None,
+    }
+}
+
+pub(super) async fn set_power_plan(plan: &str) -> bool {
+    let Some(guid) = power_plan_guid(plan) else { return false };
+    Command::new("powercfg")
+        .args(["/setactive", &guid])
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub(super) async fn launch_terminal(directory: &str, command: &str) -> bool {
+    // Windows Terminal keeps a real tab open; cmd start is the fallback on
+    // older Windows builds where wt.exe is not installed.
+    if Command::new("wt.exe")
+        .args(["-d", directory, "powershell.exe", "-NoExit", "-Command", command])
+        .spawn()
+        .is_ok()
+    {
+        return true;
+    }
+    Command::new("cmd.exe")
+        .args(["/c", "start", "", "/D", directory, "powershell.exe", "-NoExit", "-Command", command])
+        .spawn()
+        .is_ok()
 }
 
 pub(super) async fn set_volume(percent: u32) -> bool {

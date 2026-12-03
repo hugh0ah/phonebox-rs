@@ -15,6 +15,7 @@
       <div class="logo">P</div>
       <div><strong>PhoneBox</strong><span>Control center</span></div>
     </div>
+    <button class="palette-trigger" id="palette-trigger" type="button" aria-label="Abrir Command Palette"><span>Buscar o ejecutar…</span><kbd>Ctrl K</kbd></button>
     <nav class="nav" id="nav">
       <button class="nav-item active" data-view="command" title="Centro de Mando">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13h8V3H3zM13 21h8V11h-8zM3 21h8v-4H3zM13 7h8V3h-8z"/></svg>
@@ -32,6 +33,10 @@
       <button class="nav-item" data-view="control" title="Control Deck">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h3M7 13h2M14 9h3M14 13h3M7 17h10"/></svg>
         <span>Control Deck</span>
+      </button>
+      <button class="nav-item" data-view="system" title="Sistema, perfiles y procesos">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>
+        <span>Sistema</span>
       </button>
       <button class="nav-item" data-view="settings" title="Ajustes">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.22.58.76 1 1.38 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
@@ -185,6 +190,7 @@
           <div><h2>Orquestación en vivo</h2><div class="sub">Orquestador, workers y revisores · clic para enfocar la terminal</div></div>
           <span class="badge blue" id="tree-count">0 sesiones</span>
         </div>
+        <div class="toolbar agent-toolbar"><input class="input" id="agent-search" placeholder="Buscar sesión, modelo o carpeta…"><div class="filter-chips" id="agent-filters"><button class="filter-chip active" data-agent-filter="all">Todas</button><button class="filter-chip" data-agent-filter="working">Trabajando</button><button class="filter-chip" data-agent-filter="idle">En espera</button><button class="filter-chip" data-agent-filter="attention">Atención</button></div></div>
         <div class="agent-tree" id="agent-tree"><div class="empty">Cargando sesiones de OpenCode…</div></div>
       </section>
 
@@ -293,6 +299,71 @@
       </div>
     </section>
 
+    <!-- ================= SISTEMA ================= -->
+    <section class="view" id="view-system">
+      <div class="section-title"><h2>Perfiles</h2><span class="hint">Ajustes rápidos por escenario</span><button class="btn small ghost" id="system-refresh" type="button" style="margin-left:auto">Actualizar</button></div>
+      <div class="profile-grid" id="profile-grid">
+        <div class="profile-card skeleton"></div>
+        <div class="profile-card skeleton"></div>
+        <div class="profile-card skeleton"></div>
+      </div>
+
+      <div class="section-title"><h2>Energía</h2><span class="hint">Acciones del sistema</span></div>
+      <div class="power-row">
+        <button class="power-btn" id="power-lock" data-power="lock" type="button">
+          <span class="power-ic">🔒</span>
+          <span>Bloquear</span>
+          <small>Bloquea la sesión al instante</small>
+        </button>
+        <button class="power-btn" id="power-display" data-power="display-off" type="button">
+          <span class="power-ic">🌙</span>
+          <span>Apagar pantalla</span>
+          <small>Mantiene el PC en marcha</small>
+        </button>
+        <button class="power-btn danger" id="power-sleep" data-power="sleep" type="button">
+          <span class="power-ic">⏾</span>
+          <span>Suspender</span>
+          <small>Equipo en bajo consumo</small>
+        </button>
+      </div>
+
+      <div class="section-title"><h2>Procesos</h2><span class="hint">Consumo en vivo</span></div>
+      <section class="card proc-card">
+        <div class="toolbar">
+          <input class="input" id="proc-search" placeholder="Filtrar procesos…">
+          <button class="btn ghost" id="proc-refresh" type="button">Refrescar</button>
+        </div>
+        <div class="table-wrap">
+          <table class="proc-table">
+            <thead><tr><th>Proceso</th><th>PID</th><th>CPU</th><th>RAM</th><th>Acción</th></tr></thead>
+            <tbody id="proc-body">
+              <tr class="skeleton-row"><td><span class="skeleton skeleton-line"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line xs"></span></td></tr>
+              <tr class="skeleton-row"><td><span class="skeleton skeleton-line"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line xs"></span></td></tr>
+              <tr class="skeleton-row"><td><span class="skeleton skeleton-line"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line xs"></span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="section-title"><h2>Lanzador IA</h2><span class="hint">Abre una sesión en la carpeta del proyecto</span></div>
+      <section class="card launch-card">
+        <div class="launch-grid">
+          <label class="field">Herramienta
+            <select class="select" id="launch-tool">
+              <option value="opencode">OpenCode</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+            </select>
+          </label>
+          <label class="field">Carpeta de trabajo
+            <input class="input mono" id="launch-dir" placeholder="C:\Users\...\proyecto">
+          </label>
+          <button class="btn primary" id="launch-run" type="button">Lanzar sesión</button>
+        </div>
+        <p class="launch-help">Se abrirá una terminal con el agente seleccionado en esa carpeta.</p>
+      </section>
+    </section>
+
     <!-- ================= AJUSTES ================= -->
     <section class="view" id="view-settings">
       <div class="settings-grid">
@@ -333,6 +404,8 @@
     </section>
   </main>
 </div>
+<div class="palette-backdrop" id="palette" hidden><div class="palette-panel" role="dialog" aria-modal="true" aria-label="Command palette"><div class="palette-search"><span class="palette-glyph">⌘</span><input id="palette-input" placeholder="Buscar acciones, vistas, perfiles…" autocomplete="off" spellcheck="false"></div><div class="palette-results" id="palette-results"></div><div class="palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navegar</span><span><kbd>↵</kbd> abrir</span><span><kbd>esc</kbd> cerrar</span></div></div></div>
+<div class="mini-player" id="mini-player" hidden><button class="mini-art" id="mini-open" type="button" aria-label="Abrir música"><img id="mini-cover" alt=""></button><div class="mini-info"><strong id="player-title">—</strong><span id="player-artist"></span><div class="mini-bar"><i id="player-progress"></i></div></div><button class="icon-btn" id="mini-toggle" type="button" aria-label="Reproducir o pausar">▶</button><button class="icon-btn" id="player-next" type="button" aria-label="Siguiente">⏭</button></div>
 <div class="toasts" id="toasts"></div>
 <script src="/panel/panel.js" defer></script>
 </body>

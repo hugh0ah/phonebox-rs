@@ -155,6 +155,59 @@ pub(super) async fn kill_process(pid: u32) -> bool {
     Command::new("kill").args(["-TERM", &pid.to_string()]).status().await.is_ok()
 }
 
+pub(super) async fn lock_workstation() -> bool {
+    if Command::new("loginctl").arg("lock-session").status().await.map(|s| s.success()).unwrap_or(false) {
+        return true;
+    }
+    Command::new("xdg-screensaver").arg("lock").status().await.is_ok()
+}
+
+pub(super) async fn display_off() -> bool {
+    if Command::new("xset").args(["dpms", "force", "off"]).status().await.map(|s| s.success()).unwrap_or(false) {
+        return true;
+    }
+    Command::new("swaymsg").args(["output", "*", "dpms", "off"]).status().await.is_ok()
+}
+
+pub(super) async fn sleep_pc() -> bool {
+    Command::new("systemctl").arg("suspend").status().await.is_ok()
+}
+
+pub(super) async fn set_power_plan(plan: &str) -> bool {
+    let profile = match plan.trim().to_ascii_lowercase().as_str() {
+        "high" | "performance" | "alto" => "performance",
+        "saver" | "power-saver" | "powersave" | "ahorro" => "power-saver",
+        _ => "balanced",
+    };
+    Command::new("powerprofilesctl")
+        .args(["set", profile])
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub(super) async fn launch_terminal(directory: &str, command: &str) -> bool {
+    let escaped = directory.replace('\'', "'\\''");
+    let script = format!("cd '{}' && {}", escaped, command);
+    let candidates: &[(&str, &[&str])] = &[
+        ("x-terminal-emulator", &["-e", "bash", "-lc"]),
+        ("gnome-terminal", &["--", "bash", "-lc"]),
+        ("konsole", &["-e", "bash", "-lc"]),
+        ("kitty", &["bash", "-lc"]),
+        ("alacritty", &["-e", "bash", "-lc"]),
+        ("xterm", &["-e", "bash", "-lc"]),
+    ];
+    for (program, prefix) in candidates {
+        let mut args: Vec<&str> = prefix.to_vec();
+        args.push(&script);
+        if Command::new(program).args(&args).spawn().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 fn volume_backend() -> (&'static str, &'static str) {
     if which("wpctl") { ("wpctl", "@DEFAULT_AUDIO_SINK@") } else { ("pactl", "@DEFAULT_SINK@") }
 }

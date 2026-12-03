@@ -222,6 +222,14 @@ pub async fn system_snapshot() -> SystemSnapshot {
 }
 pub async fn processes() -> Vec<ProcessInfo> { imp::processes().await }
 pub async fn kill_process(pid: u32) -> bool { imp::kill_process(pid).await }
+pub async fn lock_workstation() -> bool { imp::lock_workstation().await }
+pub async fn display_off() -> bool { imp::display_off().await }
+pub async fn sleep_pc() -> bool { imp::sleep_pc().await }
+pub async fn set_power_plan(plan: &str) -> bool { imp::set_power_plan(plan).await }
+/// Opens a chat/generation tool in a visible terminal rooted at `directory`.
+pub async fn launch_terminal(directory: &str, command: &str) -> bool {
+    imp::launch_terminal(directory, command).await
+}
 
 static MEDIA_CACHE: std::sync::Mutex<Option<MediaState>> = std::sync::Mutex::new(None);
 static AUDIO_CACHE: std::sync::Mutex<Option<AudioState>> = std::sync::Mutex::new(None);

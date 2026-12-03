@@ -42,6 +42,19 @@
     frameCount: 0,
     lastFpsAt: performance.now(),
     es: null,
+    profiles: [],
+    profilesVersion: '',
+    profilesLoading: false,
+    activeProfile: '',
+    processes: [],
+    processesLoading: false,
+    lastProcLoad: 0,
+    procTimer: null,
+    agentQuery: '',
+    agentFilter: 'all',
+    paletteActions: [],
+    paletteIndex: -1,
+    paletteOpen: false,
   };
 
   const VIEW_META = {
@@ -49,6 +62,7 @@
     agents: ['Agentes IA & Límites', 'Sesiones, orquestación y cuotas de contexto en vivo.'],
     music: ['Música & Spotify', 'Control total del reproductor y letras sincronizadas.'],
     control: ['Control Deck', 'Atajos del sistema y configuración completa.'],
+    system: ['Sistema', 'Perfiles, energía, procesos y lanzador de IA.'],
     settings: ['Ajustes', 'Agente, red local, Spotify y dispositivos.'],
   };
 
@@ -72,6 +86,14 @@
     ollama: 'Ollama',
     llamacpp: 'llama.cpp',
   };
+
+  const LAUNCH_DIR_KEY = 'phonebox.launchDir';
+
+  const DEFAULT_PROFILES = [
+    { id: 'gaming', name: 'Gaming', icon: '🎮', description: 'Máximo rendimiento, volumen alto y plan de energía agresivo.', volume: 85, plan: 'high', silent: false },
+    { id: 'studio', name: 'Estudio / Código', icon: '💻', description: 'Equilibrio entre rendimiento, memoria y notificaciones.', volume: 55, plan: 'balanced', silent: false },
+    { id: 'night', name: 'Noche / Silencio', icon: '🌙', description: 'Bajo consumo, volumen contenido y notificaciones en silencio.', volume: 20, plan: 'saver', silent: true },
+  ];
 
   // ---------------------------------------------------------------- helpers
   function fmt(n, digits = 0) {
@@ -143,6 +165,12 @@
   function truncate(value, max) {
     const text = String(value ?? '');
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  }
+  function normalizeText(value) {
+    return String(value ?? '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
   }
 
   async function api(path, options = {}) {
@@ -259,15 +287,25 @@
   function drawSpark(selector, values, color, maxValue) {
     const host = $(selector);
     if (!host) return;
+    const uid = selector.replace(/[^a-z0-9]/gi, '');
     if (!values || values.length < 2) {
-      host.innerHTML = '<svg viewBox="0 0 100 40" preserveAspectRatio="none"><path d="M0 38 H100" stroke="#262c3a" stroke-width="1" fill="none"/></svg>';
+      host.innerHTML = `<svg viewBox="0 0 100 40" preserveAspectRatio="none">
+        <defs><linearGradient id="spark-${uid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".22"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+        <path d="M0 38 H100" stroke="rgba(255,255,255,.055)" stroke-width="1" fill="none"/>
+      </svg>`;
       return;
     }
     const max = Math.max(1, maxValue || Math.max(...values));
     const step = 100 / Math.max(1, values.length - 1);
     const points = values.map((v, i) => `${(i * step).toFixed(2)},${(38 - clamp(v / max, 0, 1) * 34).toFixed(2)}`);
+    const grid = [0, 1, 2, 3, 4].map((i) => {
+      const y = 4 + (34 * i) / 4;
+      return `<line x1="0" y1="${y.toFixed(2)}" x2="100" y2="${y.toFixed(2)}" stroke="rgba(255,255,255,.045)" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
+    }).join('');
     host.innerHTML = `<svg viewBox="0 0 100 40" preserveAspectRatio="none">
-      <path d="M0,38 ${points.map((p) => `L${p}`).join(' ')} L100,38 Z" fill="${color}" opacity=".13"></path>
+      <defs><linearGradient id="spark-${uid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+      ${grid}
+      <path d="M0,38 ${points.map((p) => `L${p}`).join(' ')} L100,38 Z" fill="url(#spark-${uid})"></path>
       <path d="M0,38 ${points.map((p) => `L${p}`).join(' ')}" fill="none" stroke="${color}" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"></path>
     </svg>`;
   }
@@ -376,7 +414,8 @@
     $('#gpu-vram').textContent = `${gb(gpu.vramUsed)} / ${gb(gpu.vramTotal)}`;
     $('#gpu-power').textContent = isNum(gpu.power) ? `${gpu.power.toFixed(0)} W${isNum(gpu.powerPct) ? ` · ${gpu.powerPct.toFixed(0)}%` : ''}` : isNum(gpu.powerPct) ? `${gpu.powerPct.toFixed(0)}%` : '—';
     $('#gpu-temp').textContent = isNum(gpu.temp) ? `${gpu.temp.toFixed(0)} °C${isNum(gpu.tempMax) ? ` / ${gpu.tempMax.toFixed(0)} °C` : ''}` : '—';
-    $('#gpu-driver').textContent = gpu.driver || '—';
+    const gpuClock = isNum(gpu.clock) ? `${gpu.clock.toFixed(0)} MHz` : '';
+    $('#gpu-driver').textContent = `${gpu.driver || '—'}${gpuClock ? ` · ${gpuClock}` : ''}`;
     setBar('#gpu-util-bar', gpuUtil);
     setBar('#gpu-vram-bar', gpu.vramTotal > 0 ? (gpu.vramUsed / gpu.vramTotal) * 100 : null);
     setBar('#gpu-power-bar', gpu.powerPct);
@@ -491,6 +530,7 @@
       ? '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg> Pausar'
       : '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg> Reproducir';
 
+    updateMiniPlayer();
     if (state.view === 'music') maybeLoadLyrics();
   }
 
@@ -513,6 +553,7 @@
     $('#mini-progress').style.width = dur > 0 ? `${clamp((pos / dur) * 100, 0, 100)}%` : '0%';
     $('#mini-pos').textContent = msToClock(pos);
     $('#mini-dur').textContent = msToClock(dur);
+    updateMiniPlayer();
     updateLyricsActive();
   }
 
@@ -593,7 +634,11 @@
     }
     const lines = Array.isArray(lyrics.lines) ? lyrics.lines : [];
     if (lines.length) {
-      host.innerHTML = lines.map((line, i) => `<div class="lyric-line" data-index="${i}" data-time="${Number(line.timeMs) || 0}">${esc(line.text || '♪')}</div>`).join('');
+      host.innerHTML = lines.map((line, i) => {
+        const time = Number(line.timeMs);
+        const timed = Number.isFinite(time);
+        return `<div class="lyric-line" data-index="${i}"${timed ? ` data-time="${time}" role="button" tabindex="0"` : ''}>${esc(line.text || '♪')}</div>`;
+      }).join('');
       state.lyricsActive = -1;
       $('#lyrics-badge').textContent = lyrics.synced ? 'Sincronizada' : 'Con tiempos';
       $('#lyrics-badge').className = 'badge green';
@@ -809,6 +854,7 @@
         state.limits = limits.value.body || {};
         if (Array.isArray(state.limits.services)) state.services = state.limits.services;
       }
+      prefillLaunchDir();
       renderAgents();
       renderMiniAgents();
     } catch (error) {
@@ -816,6 +862,54 @@
     } finally {
       state.workLoading = false;
     }
+  }
+
+  function agentSearchText(session) {
+    return normalizeText([
+      session.name,
+      session.title,
+      session.model,
+      session.project,
+      session.directory,
+      session.agent,
+      session.tool,
+      session.status,
+    ].join(' '));
+  }
+
+  function agentStatusMatches(session, filter) {
+    if (!filter || filter === 'all') return true;
+    if (filter === 'working') return session.status === 'working';
+    if (filter === 'idle') return session.status === 'idle';
+    if (filter === 'attention') {
+      const contextPct = Number(session.contextPct);
+      const remaining = Number(session.remainingPct);
+      return session.status === 'error'
+        || (Number.isFinite(contextPct) && contextPct >= 85)
+        || (Number.isFinite(remaining) && remaining <= 15);
+    }
+    return true;
+  }
+
+  function agentMatches(session, query, filter) {
+    if (!agentStatusMatches(session, filter)) return false;
+    return !query || agentSearchText(session).includes(query);
+  }
+
+  function filterAgentNode(node, query, filter) {
+    if (!node) return null;
+    const children = Array.isArray(node.children) ? node.children : [];
+    const visibleChildren = children.map((kid) => filterAgentNode(kid, query, filter)).filter(Boolean);
+    if (agentMatches(node, query, filter) || visibleChildren.length) {
+      return { ...node, children: visibleChildren };
+    }
+    return null;
+  }
+
+  function countAgentNodes(node) {
+    if (!node) return 0;
+    const children = Array.isArray(node.children) ? node.children : [];
+    return 1 + children.reduce((sum, kid) => sum + countAgentNodes(kid), 0);
   }
 
   function renderAgents() {
@@ -830,21 +924,33 @@
     const liveSessions = sessions.length;
     const totalTokens = Number(totals.tokens) || sessions.reduce((sum, s) => sum + (Number(s.tokens) || 0), 0);
     const maxCtx = sessions.reduce((max, s) => Math.max(max, Number(s.contextPct) || 0), 0);
+    const query = normalizeText(state.agentQuery || '');
+    const filter = state.agentFilter || 'all';
+    const visibleSessions = sessions.filter((session) => agentMatches(session, query, filter));
 
     $('#sum-active').textContent = fmt(activeServices);
     $('#sum-sessions').textContent = fmt(liveSessions);
     $('#sum-tokens').textContent = tokens(totalTokens);
     $('#sum-context').textContent = maxCtx > 0 ? `${Math.round(maxCtx)}%` : '—';
-    $('#tree-count').textContent = `${sessions.length} ${sessions.length === 1 ? 'sesión' : 'sesiones'}`;
 
     const roots = work.tree?.roots || [];
+    const visibleRoots = roots.map((root) => filterAgentNode(root, query, filter)).filter(Boolean);
+    const visibleCount = roots.length
+      ? visibleRoots.reduce((sum, root) => sum + countAgentNodes(root), 0)
+      : visibleSessions.length;
+    $('#tree-count').textContent = `${visibleCount} ${visibleCount === 1 ? 'sesión' : 'sesiones'}`;
+
     const treeHost = $('#agent-tree');
     if (!sessions.length) {
       treeHost.innerHTML = '<div class="empty">No hay sesiones de OpenCode recientes. Abre una sesión para verla aquí.</div>';
+    } else if (!visibleSessions.length) {
+      treeHost.innerHTML = '<div class="empty">No hay sesiones que coincidan con la búsqueda o el filtro.</div>';
     } else if (!roots.length) {
-      treeHost.innerHTML = sessions.map((s) => agentCard(s, false)).join('');
+      treeHost.innerHTML = visibleSessions.map((s) => agentCard(s, false)).join('');
+    } else if (!visibleRoots.length) {
+      treeHost.innerHTML = '<div class="empty">No hay sesiones que coincidan con la búsqueda o el filtro.</div>';
     } else {
-      treeHost.innerHTML = roots.map((root) => renderTreeNode(root, 0)).join('');
+      treeHost.innerHTML = visibleRoots.map((root) => renderTreeNode(root, 0)).join('');
     }
     bindAgentClicks();
     renderServices(services);
@@ -1404,10 +1510,572 @@
     }
   }
 
+  // ---------------------------------------------------------------- system
+  async function ensureConfigVersion() {
+    if (state.profilesVersion) return state.profilesVersion;
+    if (state.configVersion) return state.configVersion;
+    try {
+      const { headers } = await api('/api/settings');
+      state.profilesVersion = headers.get('x-config-version') || '';
+    } catch {
+      /* La versión es opcional: el servidor acepta PUT sin cabecera. */
+    }
+    return state.profilesVersion;
+  }
+
+  function normalizeProfile(raw, index) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const fallback = DEFAULT_PROFILES[index] || DEFAULT_PROFILES[0];
+    const id = String(source.id ?? source.key ?? fallback.id ?? `profile-${index}`);
+    const name = String(source.name ?? source.label ?? source.title ?? fallback.name ?? id);
+    const planRaw = String(source.plan ?? source.powerPlan ?? fallback.plan ?? 'balanced').toLowerCase();
+    const plan = ['high', 'performance', 'max'].includes(planRaw)
+      ? 'high'
+      : ['saver', 'power-saver', 'low', 'ahorro'].includes(planRaw)
+        ? 'saver'
+        : 'balanced';
+    return {
+      ...source,
+      id,
+      name,
+      icon: String(source.icon ?? fallback.icon ?? '🎛️'),
+      description: String(source.description ?? source.desc ?? fallback.description ?? ''),
+      volume: clamp(Number(source.volume ?? source.vol ?? fallback.volume ?? 50) || 0, 0, 100),
+      plan,
+      silent: !!(source.silent ?? source.muted ?? source.quiet ?? fallback.silent),
+    };
+  }
+
+  async function loadProfiles(force = false) {
+    if (state.profilesLoading) return;
+    state.profilesLoading = true;
+    const grid = $('#profile-grid');
+    if (grid) grid.classList.add('is-loading');
+    try {
+      const { body, headers } = await api('/api/profiles');
+      const list = Array.isArray(body) ? body : (Array.isArray(body?.profiles) ? body.profiles : []);
+      state.profiles = (list.length ? list : DEFAULT_PROFILES)
+        .slice(0, 3)
+        .map((profile, index) => normalizeProfile(profile, index));
+      const active = state.profiles.find((profile) => profile.active);
+      if (active) state.activeProfile = String(active.id);
+      const version = headers.get('x-config-version');
+      if (version) state.profilesVersion = version;
+      renderProfiles();
+    } catch (error) {
+      if (grid) grid.innerHTML = `<div class="empty" style="grid-column:1/-1">No se pudieron cargar los perfiles: ${esc(error.message)}</div>`;
+      toast(`Perfiles: ${error.message}`, 'err');
+    } finally {
+      state.profilesLoading = false;
+      if (grid) grid.classList.remove('is-loading');
+    }
+  }
+
+  function renderProfiles() {
+    const host = $('#profile-grid');
+    if (!host) return;
+    const profiles = Array.isArray(state.profiles) ? state.profiles : [];
+    if (!profiles.length) {
+      host.innerHTML = '<div class="empty" style="grid-column:1/-1">No hay perfiles disponibles.</div>';
+      return;
+    }
+    const planOptions = [['high', 'Alto'], ['balanced', 'Equilibrado'], ['saver', 'Ahorro']];
+    host.innerHTML = profiles.map((profile, index) => {
+      const id = esc(profile.id || `profile-${index}`);
+      const name = esc(profile.name || `Perfil ${index + 1}`);
+      const icon = esc(profile.icon || '🎛️');
+      const description = esc(profile.description || '');
+      const volume = clamp(Number(profile.volume) || 0, 0, 100);
+      const plan = ['high', 'balanced', 'saver'].includes(profile.plan) ? profile.plan : 'balanced';
+      const planLabel = plan === 'high' ? 'Rendimiento alto' : plan === 'saver' ? 'Ahorro' : 'Equilibrado';
+      const silent = !!profile.silent;
+      const active = String(profile.id) === String(state.activeProfile);
+      const options = planOptions.map(([value, label]) => `<option value="${value}"${value === plan ? ' selected' : ''}>${label}</option>`).join('');
+      return `<article class="profile-card${active ? ' active' : ''}" data-profile-id="${id}">
+        <div class="p-top"><span class="p-ico">${icon}</span><div class="grow"><strong>${name}</strong><div class="p-sub">${planLabel}</div></div></div>
+        <p>${description}</p>
+        <div class="p-sliders">
+          <label>Volumen <input type="range" min="0" max="100" value="${volume}" data-profile-volume></label>
+          <label>Plan <select class="select" data-profile-plan>${options}</select></label>
+          <label>Silencio <input type="checkbox" data-profile-silent${silent ? ' checked' : ''}></label>
+        </div>
+        <div class="row wrap" style="margin-top:10px;gap:8px">
+          <button class="btn small primary" type="button" data-profile-save>Guardar</button>
+          <button class="btn small" type="button" data-profile-apply>Aplicar</button>
+        </div>
+      </article>`;
+    }).join('');
+  }
+
+  async function saveProfiles(button) {
+    if (!state.profiles.length) {
+      toast('No hay perfiles para guardar.', 'warn');
+      return;
+    }
+    const original = button?.textContent || 'Guardar';
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Guardando…';
+    }
+    try {
+      const version = await ensureConfigVersion();
+      const headers = version ? { 'x-config-version': version } : {};
+      const profiles = state.profiles.map((profile) => ({
+        id: profile.id,
+        name: profile.name,
+        icon: profile.icon,
+        description: profile.description,
+        powerPlan: profile.plan,
+        volume: profile.volume,
+        muted: !!profile.silent,
+      }));
+      const { body } = await api('/api/settings', { method: 'PUT', headers, body: { profiles } });
+      state.profilesVersion = body?.version || state.profilesVersion || version;
+      state.configVersion = state.profilesVersion || state.configVersion;
+      state.lastConfigLoad = 0;
+      toast('Perfiles guardados.', 'ok');
+    } catch (error) {
+      if (error.status === 409) {
+        toast('Los perfiles cambiaron en otra pestaña. Recarga antes de guardar.', 'warn', 7000);
+      } else {
+        toast(`No se pudieron guardar los perfiles: ${error.message}`, 'err');
+      }
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }
+
+  async function applyProfile(id, name, button) {
+    if (!id) return;
+    const original = button?.textContent || 'Aplicar';
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Aplicando…';
+    }
+    try {
+      const { body } = await api('/api/profiles/apply', { method: 'POST', body: { id } });
+      if (body && body.ok === false) {
+        toast(body.error || 'No se pudo aplicar el perfil.', 'err');
+        return;
+      }
+      state.activeProfile = String(id);
+      renderProfiles();
+      toast(body?.message || `Perfil ${name || id} aplicado.`, 'ok');
+    } catch (error) {
+      toast(`No se pudo aplicar el perfil: ${error.message}`, 'err');
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }
+
+  function processSkeletonRows() {
+    return Array.from({ length: 3 }, () => '<tr class="skeleton-row"><td><span class="skeleton skeleton-line"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line sm"></span></td><td><span class="skeleton skeleton-line xs"></span></td></tr>').join('');
+  }
+
+  async function loadProcesses(force = false, silent = false) {
+    if (state.processesLoading) return;
+    if (!force && Date.now() - state.lastProcLoad < 2000) return;
+    state.processesLoading = true;
+    state.lastProcLoad = Date.now();
+    const bodyHost = $('#proc-body');
+    if (bodyHost && !state.processes.length) bodyHost.innerHTML = processSkeletonRows();
+    try {
+      let response;
+      try {
+        response = await api('/api/processes');
+      } catch (error) {
+        if (error.status === 404) response = await api('/api/procs');
+        else throw error;
+      }
+      const raw = response.body;
+      const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.processes) ? raw.processes : []);
+      state.processes = list.map((proc) => ({
+        pid: Number(proc.pid) || 0,
+        name: proc.name || proc.process || '—',
+        cpu: Number(proc.cpu) || 0,
+        memMb: Number(proc.memMb ?? proc.mem_mb ?? proc.ramMb ?? proc.memoryMb) || 0,
+      })).filter((proc) => proc.pid > 0);
+      renderProcesses();
+    } catch (error) {
+      if (bodyHost) bodyHost.innerHTML = `<tr class="table-empty"><td colspan="5">No se pudieron cargar los procesos: ${esc(error.message)}</td></tr>`;
+      if (!silent) toast(`Procesos: ${error.message}`, 'err');
+    } finally {
+      state.processesLoading = false;
+    }
+  }
+
+  function renderProcesses() {
+    const host = $('#proc-body');
+    if (!host) return;
+    const query = normalizeText($('#proc-search')?.value || '');
+    const matches = state.processes
+      .filter((proc) => !query || normalizeText(`${proc.name} ${proc.pid}`).includes(query))
+      .sort((a, b) => (b.cpu - a.cpu) || (b.memMb - a.memMb));
+    const list = matches.slice(0, 15);
+    if (!list.length) {
+      host.innerHTML = `<tr class="table-empty"><td colspan="5">${state.processes.length ? 'Sin procesos que coincidan.' : 'No hay datos de procesos.'}</td></tr>`;
+      return;
+    }
+    const maxCpu = Math.max(1, ...list.map((proc) => proc.cpu));
+    const maxMem = Math.max(1, ...list.map((proc) => proc.memMb));
+    host.innerHTML = list.map((proc) => {
+      const cpuWidth = clamp((proc.cpu / maxCpu) * 100, 0, 100);
+      const memWidth = clamp((proc.memMb / maxMem) * 100, 0, 100);
+      return `<tr data-pid="${proc.pid}">
+        <td class="p-name" title="${esc(proc.name)}">${esc(truncate(proc.name, 42))}</td>
+        <td class="mono">${proc.pid}</td>
+        <td><div class="p-meter"><div class="bar"><i style="width:${cpuWidth.toFixed(1)}%"></i></div><span>${proc.cpu.toFixed(1)}%</span></div></td>
+        <td><div class="p-meter"><div class="bar"><i style="width:${memWidth.toFixed(1)}%"></i></div><span>${proc.memMb.toFixed(0)} MB</span></div></td>
+        <td><button class="btn small ghost" type="button" data-kill="${proc.pid}" title="Cerrar ${esc(proc.name)}">🗙</button></td>
+      </tr>`;
+    }).join('');
+  }
+
+  async function killProcess(pid, name, button) {
+    if (!pid) return;
+    const original = button?.textContent || '🗙';
+    if (button) {
+      button.disabled = true;
+      button.textContent = '…';
+    }
+    try {
+      try {
+        await api('/api/processes/kill', { method: 'POST', body: { pid } });
+      } catch (error) {
+        if (error.status === 404) await api(`/api/procs/${pid}`, { method: 'DELETE' });
+        else throw error;
+      }
+      toast(`Proceso ${name || pid} cerrado.`, 'ok');
+      await loadProcesses(true, true);
+    } catch (error) {
+      toast(`No se pudo cerrar ${name || pid}: ${error.message}`, 'err');
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }
+
+  function startProcPoll() {
+    stopProcPoll();
+    state.procTimer = setInterval(() => {
+      if (state.view !== 'system') {
+        stopProcPoll();
+        return;
+      }
+      loadProcesses(true, true);
+    }, 5000);
+  }
+
+  function stopProcPoll() {
+    if (state.procTimer) {
+      clearInterval(state.procTimer);
+      state.procTimer = null;
+    }
+  }
+
+  async function loadSystem(force = false) {
+    await Promise.allSettled([loadProfiles(force), loadProcesses(force, true)]);
+  }
+
+  async function powerAction(action, button) {
+    if (!action) return;
+    if (action === 'sleep' && !confirm('La sesión quedará suspendida. ¿Continuar?')) return;
+    if (action === 'display-off' && !confirm('La pantalla se apagará. Se recupera moviendo el ratón o pulsando una tecla. ¿Continuar?')) return;
+    if (button) button.disabled = true;
+    try {
+      const { body } = await api(`/api/power/${encodeURIComponent(action)}`, { method: 'POST' });
+      if (body && body.ok === false) {
+        toast(body.error || 'La acción de energía no se pudo completar.', 'warn');
+        return;
+      }
+      const message = action === 'lock'
+        ? 'Sesión bloqueada.'
+        : action === 'display-off'
+          ? 'Pantalla apagada. Mueve el ratón o pulsa una tecla para recuperarla.'
+          : 'Equipo suspendido.';
+      toast(message, 'ok');
+    } catch (error) {
+      toast(`Energía: ${error.message}`, 'err');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function prefillLaunchDir() {
+    const input = $('#launch-dir');
+    if (!input || input.value.trim()) return;
+    let saved = '';
+    try { saved = localStorage.getItem(LAUNCH_DIR_KEY) || ''; } catch { /* almacenamiento no disponible */ }
+    const sessionDir = state.work?.sessions?.[0]?.directory || '';
+    const directory = saved || sessionDir;
+    if (directory) input.value = directory;
+  }
+
+  async function launchTool(tool, button) {
+    const input = $('#launch-dir');
+    let saved = '';
+    try { saved = localStorage.getItem(LAUNCH_DIR_KEY) || ''; } catch { /* almacenamiento no disponible */ }
+    const directory = String(input?.value || saved || '').trim();
+    if (!directory) {
+      toast('Indica una carpeta de trabajo para lanzar la sesión.', 'warn');
+      goView('system');
+      setTimeout(() => $('#launch-dir')?.focus(), 80);
+      return;
+    }
+    const target = button || $('#launch-run');
+    const original = target?.textContent || '';
+    if (target) {
+      target.disabled = true;
+      target.textContent = 'Lanzando…';
+    }
+    try {
+      const { body } = await api('/api/work/launch', { method: 'POST', body: { tool, directory } });
+      if (body && body.ok === false) {
+        toast(body.error || 'No se pudo lanzar la sesión.', 'err');
+        return;
+      }
+      try { localStorage.setItem(LAUNCH_DIR_KEY, directory); } catch { /* almacenamiento no disponible */ }
+      if (input) input.value = directory;
+      toast(`${toolLabel(tool)} lanzado en ${directory}.`, 'ok');
+      setTimeout(() => loadWork(true), 1200);
+    } catch (error) {
+      toast(`Lanzador: ${error.message}`, 'err');
+    } finally {
+      if (target) {
+        target.disabled = false;
+        target.textContent = original;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- palette
+  function paletteProfileList() {
+    return (Array.isArray(state.profiles) && state.profiles.length ? state.profiles : DEFAULT_PROFILES).slice(0, 3);
+  }
+
+  function buildPaletteActions() {
+    const actions = [];
+    const views = [
+      ['command', 'Centro de Mando', 'Vista general del PC', 'dashboard,inicio,centro,mando,resumen'],
+      ['agents', 'Agentes', 'Sesiones, límites y servicios IA', 'agentes,ia,sessions,work,limites,servicios'],
+      ['music', 'Música', 'Reproductor, cola y letras', 'musica,spotify,reproductor,letras,cola'],
+      ['control', 'Control Deck', 'Atajos y configuración', 'control,deck,atajos,config'],
+      ['system', 'Sistema', 'Perfiles, energía, procesos y lanzador', 'sistema,perfiles,procesos,energia,lanzador'],
+      ['settings', 'Ajustes', 'Agente, red local y dispositivos', 'ajustes,settings,config,red,dispositivos'],
+    ];
+    views.forEach(([view, label, meta, keywords]) => {
+      actions.push({
+        id: `view:${view}`,
+        label: `Ir a ${label}`,
+        meta,
+        keywords,
+        icon: '↗',
+        run: () => goView(view),
+      });
+    });
+    paletteProfileList().forEach((profile) => {
+      actions.push({
+        id: `profile:${profile.id}`,
+        label: `Aplicar perfil ${profile.name}`,
+        meta: 'Perfiles',
+        keywords: `perfil profile ${profile.name} ${profile.id} ${profile.description || ''}`,
+        icon: profile.icon || '🎛️',
+        run: () => applyProfile(profile.id, profile.name),
+      });
+    });
+    actions.push(
+      { id: 'power:lock', label: 'Bloquear sesión', meta: 'Energía', keywords: 'bloquear lock seguridad energia', icon: '🔒', run: () => powerAction('lock') },
+      { id: 'power:display', label: 'Apagar pantalla', meta: 'Energía', keywords: 'apagar pantalla display monitor off energia', icon: '🌙', run: () => powerAction('display-off') },
+      { id: 'power:sleep', label: 'Suspender equipo', meta: 'Energía', keywords: 'suspender sleep dormir energia', icon: '⏾', run: () => powerAction('sleep') },
+    );
+    [['opencode', 'OpenCode'], ['claude', 'Claude Code'], ['codex', 'Codex']].forEach(([tool, label]) => {
+      actions.push({
+        id: `launch:${tool}`,
+        label: `Lanzar ${label}`,
+        meta: 'Lanzador IA',
+        keywords: `lanzar launch ${tool} ${label} terminal carpeta`,
+        icon: '🚀',
+        run: () => launchTool(tool),
+      });
+    });
+    actions.push(
+      { id: 'media:toggle', label: 'Reproducir / pausar', meta: 'Música', keywords: 'reproducir pausar play pause media', icon: '⏯', run: () => mediaAction('/api/media/play-pause') },
+      { id: 'media:next', label: 'Siguiente pista', meta: 'Música', keywords: 'siguiente next cancion media', icon: '⏭', run: () => mediaAction('/api/media/next') },
+      { id: 'media:open', label: 'Abrir Música', meta: 'Música', keywords: 'abrir musica reproductor spotify', icon: '🎵', run: () => goView('music') },
+      { id: 'refresh:all', label: 'Refrescar datos', meta: 'Sistema', keywords: 'refrescar actualizar refresh reload datos', icon: '↻', run: () => refreshAll() },
+    );
+    return actions;
+  }
+
+  function goView(view) {
+    if (!VIEW_META[view]) {
+      toast('Vista no disponible.', 'warn');
+      return;
+    }
+    if (view === 'system' && !$('#view-system')) {
+      toast('La vista Sistema aún no está disponible.', 'warn');
+      return;
+    }
+    setView(view);
+  }
+
+  async function refreshAll() {
+    await Promise.allSettled([pollState(), refreshMedia()]);
+    if (state.view === 'agents') await loadWork(true);
+    if (state.view === 'system') await loadSystem(true);
+    if (state.view === 'music') {
+      await Promise.allSettled([loadSpotify(true), loadQueue(true), loadPlaylists(true)]);
+    }
+    if (state.view === 'control' || state.view === 'settings') await loadConfig(true);
+    if (state.view === 'settings') await loadSettings();
+    toast('Datos actualizados.', 'ok', 1600);
+  }
+
+  function openPalette() {
+    const palette = $('#palette');
+    if (!palette) return;
+    state.paletteOpen = true;
+    palette.hidden = false;
+    document.body.classList.add('palette-open');
+    document.body.style.overflow = 'hidden';
+    const input = $('#palette-input');
+    if (input) input.value = '';
+    renderPalette('');
+    if (input) {
+      input.focus();
+      if (typeof input.select === 'function') input.select();
+    }
+  }
+
+  function closePalette() {
+    const palette = $('#palette');
+    if (!palette) return;
+    state.paletteOpen = false;
+    palette.hidden = true;
+    document.body.classList.remove('palette-open');
+    document.body.style.overflow = '';
+  }
+
+  function togglePalette() {
+    if (state.paletteOpen) closePalette();
+    else openPalette();
+  }
+
+  function setPaletteActive(index) {
+    const items = $$('#palette-results .palette-item');
+    if (!items.length) {
+      state.paletteIndex = -1;
+      return;
+    }
+    const next = ((index % items.length) + items.length) % items.length;
+    state.paletteIndex = next;
+    items.forEach((item, i) => item.classList.toggle('active', i === next));
+    items[next].scrollIntoView({ block: 'nearest' });
+  }
+
+  function movePalette(delta) {
+    setPaletteActive((state.paletteIndex < 0 ? 0 : state.paletteIndex) + delta);
+  }
+
+  function renderPalette(query = '') {
+    const host = $('#palette-results');
+    if (!host) return;
+    const normalized = normalizeText(String(query).trim());
+    const all = buildPaletteActions();
+    const filtered = normalized
+      ? all.filter((action) => normalizeText(`${action.label} ${action.meta} ${action.keywords}`).includes(normalized))
+      : all;
+    state.paletteActions = filtered;
+    state.paletteIndex = filtered.length ? 0 : -1;
+    host.scrollTop = 0;
+    if (!filtered.length) {
+      host.innerHTML = `<div class="palette-empty">Sin resultados para “${esc(String(query).trim())}”.</div>`;
+      return;
+    }
+    host.innerHTML = filtered.map((action, index) => `<button class="palette-item${index === 0 ? ' active' : ''}" type="button" data-action="${esc(action.id)}">
+      <span class="pi-ic">${esc(action.icon || '•')}</span>
+      <div class="pi-body"><div class="pi-title">${esc(action.label)}</div><div class="pi-meta">${esc(action.meta || '')}</div></div>
+      <span class="pi-key"></span>
+    </button>`).join('');
+  }
+
+  function runPaletteAction(id) {
+    const action = state.paletteActions.find((item) => item.id === id);
+    if (!action) return;
+    closePalette();
+    try {
+      const result = action.run();
+      if (result && typeof result.then === 'function') {
+        result.catch((error) => toast(error?.message || 'La acción falló.', 'err'));
+      }
+    } catch (error) {
+      toast(error?.message || 'La acción falló.', 'err');
+    }
+  }
+
+  // ---------------------------------------------------------------- mini player
+  function updateMiniPlayer() {
+    const host = $('#mini-player');
+    if (!host) return;
+    const media = state.media || {};
+    const has = !!(media.title || media.artist);
+    const visible = has && state.view !== 'music';
+    host.hidden = !visible;
+    if (!visible) return;
+
+    const title = media.title || media.artist || '—';
+    const artist = media.artist || 'Artista desconocido';
+    const titleEl = host.querySelector('#player-title');
+    const artistEl = host.querySelector('#player-artist');
+    const cover = host.querySelector('#mini-cover');
+    const progress = host.querySelector('#player-progress');
+    const toggle = host.querySelector('#mini-toggle');
+
+    if (titleEl) titleEl.textContent = title;
+    if (artistEl) artistEl.textContent = media.album ? `${artist} · ${media.album}` : artist;
+
+    if (cover) {
+      const url = media.art ? (media.artUrl || `/api/media/art?v=${media.artVersion || 0}`) : '';
+      if (url) {
+        if (cover.dataset.url !== url) {
+          cover.dataset.url = url;
+          cover.src = url;
+        }
+        cover.alt = title;
+        cover.style.display = '';
+      } else {
+        cover.removeAttribute('src');
+        cover.dataset.url = '';
+        cover.alt = '';
+        cover.style.display = 'none';
+      }
+    }
+
+    const duration = Number(media.durMs) || 0;
+    const position = currentPosition();
+    if (progress) progress.style.width = duration > 0 ? `${clamp((position / duration) * 100, 0, 100)}%` : '0%';
+
+    if (toggle) {
+      const playing = !!media.playing;
+      toggle.textContent = playing ? '⏸' : '▶';
+      toggle.title = playing ? 'Pausar' : 'Reproducir';
+      toggle.setAttribute('aria-label', playing ? 'Pausar' : 'Reproducir');
+    }
+  }
+
   // ---------------------------------------------------------------- view
   function setView(view, push = true) {
     if (!VIEW_META[view]) view = 'command';
     state.view = view;
+    if (view !== 'system') stopProcPoll();
     $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
     $$('.view').forEach((section) => section.classList.toggle('active', section.id === `view-${view}`));
     $('#view-title').textContent = VIEW_META[view][0];
@@ -1416,8 +2084,18 @@
     if (view === 'agents') loadWork();
     if (view === 'music') { loadSpotify(); maybeLoadLyrics(); loadQueue(); loadPlaylists(); }
     if (view === 'control') loadConfig();
+    if (view === 'system') {
+      if ($('#view-system')) {
+        prefillLaunchDir();
+        loadSystem();
+        startProcPoll();
+      } else {
+        stopProcPoll();
+      }
+    }
     if (view === 'settings') loadSettings();
     if (view === 'command') drawChart();
+    updateMiniPlayer();
   }
 
   // ---------------------------------------------------------------- bindings
@@ -1486,6 +2164,13 @@
       if (!line) return;
       mediaAction('/api/media/seek', { positionMs: Number(line.dataset.time) });
     });
+    $('#lyrics').addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const line = event.target.closest('.lyric-line[data-time]');
+      if (!line) return;
+      event.preventDefault();
+      mediaAction('/api/media/seek', { positionMs: Number(line.dataset.time) });
+    });
 
     // spotify
     $('#spotify-save').addEventListener('click', () => saveSpotifyClient($('#spotify-client-id'), $('#spotify-save')));
@@ -1540,6 +2225,139 @@
     $('#settings-spotify-link').addEventListener('click', startSpotifyAuth);
     $('#pair-btn').addEventListener('click', startPairing);
     $('#phones-refresh').addEventListener('click', () => loadSettings().then(() => toast('Dispositivos actualizados.', 'ok', 1600)));
+
+    // system
+    $('#system-refresh')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      const original = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Actualizando…';
+      try {
+        await loadSystem(true);
+        toast('Sistema actualizado.', 'ok', 1600);
+      } finally {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    });
+    $('#proc-refresh')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      const original = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Refrescando…';
+      try {
+        await loadProcesses(true);
+        toast('Procesos actualizados.', 'ok', 1600);
+      } finally {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    });
+    $('#proc-search')?.addEventListener('input', () => renderProcesses());
+    $('#proc-body')?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-kill]');
+      if (!button) return;
+      const row = button.closest('tr');
+      const name = row?.querySelector('.p-name')?.textContent || 'proceso';
+      const pid = Number(button.dataset.kill) || 0;
+      if (!pid) return;
+      if (!confirm(`¿Cerrar ${name} (PID ${pid})?`)) return;
+      killProcess(pid, name, button);
+    });
+    const onProfileEdit = (event) => {
+      const card = event.target.closest('[data-profile-id]');
+      if (!card) return;
+      const profile = state.profiles.find((item) => String(item.id) === card.dataset.profileId);
+      if (!profile) return;
+      if (event.target.matches('[data-profile-volume]')) profile.volume = clamp(Number(event.target.value) || 0, 0, 100);
+      else if (event.target.matches('[data-profile-plan]')) profile.plan = event.target.value;
+      else if (event.target.matches('[data-profile-silent]')) profile.silent = !!event.target.checked;
+    };
+    $('#profile-grid')?.addEventListener('input', onProfileEdit);
+    $('#profile-grid')?.addEventListener('change', onProfileEdit);
+    $('#profile-grid')?.addEventListener('click', (event) => {
+      const card = event.target.closest('[data-profile-id]');
+      if (!card) return;
+      const profile = state.profiles.find((item) => String(item.id) === card.dataset.profileId);
+      if (!profile) return;
+      if (event.target.closest('[data-profile-save]')) saveProfiles(event.target.closest('button'));
+      else if (event.target.closest('[data-profile-apply]')) applyProfile(profile.id, profile.name, event.target.closest('button'));
+    });
+    $('#launch-run')?.addEventListener('click', () => launchTool($('#launch-tool')?.value || 'opencode', $('#launch-run')));
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-power]');
+      if (!button || button.disabled) return;
+      powerAction(button.dataset.power, button);
+    });
+
+    // agents
+    $('#agent-search')?.addEventListener('input', (event) => {
+      state.agentQuery = event.target.value;
+      renderAgents();
+    });
+    $('#agent-filters')?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-agent-filter]');
+      if (!button) return;
+      state.agentFilter = button.dataset.agentFilter || 'all';
+      $$('[data-agent-filter]', event.currentTarget).forEach((chip) => chip.classList.toggle('active', chip === button));
+      renderAgents();
+    });
+
+    // command palette
+    $('#palette-trigger')?.addEventListener('click', openPalette);
+    $('#palette')?.addEventListener('click', (event) => {
+      if (event.target === event.currentTarget) closePalette();
+    });
+    $('#palette-input')?.addEventListener('input', (event) => renderPalette(event.target.value));
+    $('#palette-input')?.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        movePalette(1);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        movePalette(-1);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        const action = state.paletteActions[state.paletteIndex];
+        if (action) runPaletteAction(action.id);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        closePalette();
+      }
+    });
+    $('#palette-results')?.addEventListener('click', (event) => {
+      const item = event.target.closest('.palette-item');
+      if (item) runPaletteAction(item.dataset.action);
+    });
+    $('#palette-results')?.addEventListener('mousemove', (event) => {
+      const item = event.target.closest('.palette-item');
+      if (!item) return;
+      const items = $$('#palette-results .palette-item');
+      const index = items.indexOf(item);
+      if (index >= 0 && index !== state.paletteIndex) setPaletteActive(index);
+    });
+    document.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === 'k' || event.key === 'K')) {
+        event.preventDefault();
+        togglePalette();
+        return;
+      }
+      if (state.paletteOpen && event.key === 'Escape') {
+        event.preventDefault();
+        closePalette();
+      }
+    });
+
+    // mini player
+    const miniPlayer = $('#mini-player');
+    if (miniPlayer) {
+      miniPlayer.addEventListener('click', (event) => {
+        if (!event.target.closest('button')) setView('music');
+      });
+      miniPlayer.querySelector('#mini-open')?.addEventListener('click', () => setView('music'));
+      miniPlayer.querySelector('#mini-toggle')?.addEventListener('click', () => mediaAction('/api/media/play-pause'));
+      miniPlayer.querySelector('#player-next')?.addEventListener('click', () => mediaAction('/api/media/next'));
+    }
 
     window.addEventListener('resize', () => drawChart());
     window.addEventListener('hashchange', () => setView(location.hash.slice(1) || 'command', false));

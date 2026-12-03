@@ -576,6 +576,218 @@ async fn kill_proc(Path(pid): Path<u32>) -> StatusCode {
     if platform::kill_process(pid).await { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
 }
 
+fn profile_defaults() -> Vec<Value> {
+    vec![
+        json!({ "id": "gaming", "name": "Gaming", "icon": "🎮", "description": "Máximo rendimiento", "powerPlan": "high", "volume": 80, "muted": false }),
+        json!({ "id": "studio", "name": "Estudio / Código", "icon": "💻", "description": "Equilibrio y concentración", "powerPlan": "balanced", "volume": 55, "muted": false }),
+        json!({ "id": "night", "name": "Noche / Silencio", "icon": "🌙", "description": "Bajo consumo y silencio", "powerPlan": "saver", "volume": 20, "muted": true }),
+    ]
+}
+
+/// Applies a partial profile over the defaults, ignoring unknown or invalid keys.
+fn merge_profile(profile: &mut Value, patch: &Value) {
+    let Some(obj) = patch.as_object() else { return };
+    if let Some(v) = obj.get("name").and_then(Value::as_str) {
+        profile["name"] = json!(v);
+    }
+    if let Some(v) = obj.get("icon").and_then(Value::as_str) {
+        profile["icon"] = json!(v);
+    }
+    if let Some(v) = obj.get("description").and_then(Value::as_str) {
+        profile["description"] = json!(v);
+    }
+    if let Some(v) = obj.get("powerPlan").and_then(Value::as_str) {
+        profile["powerPlan"] = json!(v);
+    }
+    if let Some(v) = obj.get("volume") {
+        let volume = v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| *f >= 0.0 && *f <= 100.0)
+                .map(|f| f as u64)
+        });
+        if let Some(volume) = volume.filter(|n| *n <= 100) {
+            profile["volume"] = json!(volume);
+        }
+    }
+    if let Some(v) = obj.get("muted").and_then(Value::as_bool) {
+        profile["muted"] = json!(v);
+    }
+}
+
+/// Resolves the three built-in profiles merged with `config.profiles`, which
+/// may be either an array of partial objects or an object keyed by profile id.
+fn configured_profiles(cfg: &Value) -> (Vec<Value>, bool) {
+    let mut profiles = profile_defaults();
+    let Some(value) = cfg.get("profiles") else {
+        return (profiles, false);
+    };
+    let mut custom = false;
+    if let Some(items) = value.as_array() {
+        custom = true;
+        for patch in items {
+            let Some(id) = patch.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(profile) = profiles.iter_mut().find(|p| p["id"].as_str() == Some(id)) {
+                merge_profile(profile, patch);
+            }
+        }
+    } else if let Some(map) = value.as_object() {
+        custom = true;
+        for (id, patch) in map {
+            if let Some(profile) = profiles
+                .iter_mut()
+                .find(|p| p["id"].as_str() == Some(id.as_str()))
+            {
+                merge_profile(profile, patch);
+            }
+        }
+    }
+    (profiles, custom)
+}
+
+async fn get_profiles(State(s): State<AppState>) -> Json<Value> {
+    let cfg = s.config.get();
+    let (profiles, custom) = configured_profiles(&cfg);
+    Json(json!({ "profiles": profiles, "custom": custom }))
+}
+
+async fn apply_profile(State(s): State<AppState>, Json(value): Json<Value>) -> Response {
+    let id = value.get("id").and_then(Value::as_str).unwrap_or("");
+    let cfg = s.config.get();
+    let (profiles, _) = configured_profiles(&cfg);
+    let Some(profile) = profiles.into_iter().find(|p| p["id"].as_str() == Some(id)) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Perfil desconocido" })),
+        )
+            .into_response();
+    };
+    let plan = profile["powerPlan"]
+        .as_str()
+        .unwrap_or("balanced")
+        .to_string();
+    let volume = profile["volume"].as_u64().unwrap_or(0) as u32;
+    let muted = profile["muted"].as_bool().unwrap_or(false);
+    let applied_plan = platform::set_power_plan(&plan).await;
+    let applied_volume = platform::set_volume(volume).await;
+    let applied_muted = platform::set_muted(muted).await;
+    Json(json!({
+        "ok": true,
+        "profile": profile,
+        "applied": {
+            "powerPlan": applied_plan,
+            "volume": applied_volume,
+            "muted": applied_muted,
+        },
+    }))
+    .into_response()
+}
+
+async fn get_processes(State(_s): State<AppState>) -> Json<Value> {
+    let mut list: Vec<ProcessInfo> = platform::processes().await;
+    list.sort_by(|a, b| {
+        b.cpu
+            .partial_cmp(&a.cpu)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.mem_mb
+                    .partial_cmp(&a.mem_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    list.truncate(50);
+    let count = list.len();
+    let processes: Vec<Value> = list.iter().map(ProcessInfo::to_json).collect();
+    Json(json!({ "processes": processes, "count": count }))
+}
+
+async fn kill_process(State(_s): State<AppState>, Json(value): Json<Value>) -> Response {
+    let pid = value
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or(0);
+    let error = if pid == 0 {
+        Some("PID no válido")
+    } else if pid == 4 {
+        Some("No se puede cerrar un proceso del sistema")
+    } else if pid < 8 {
+        Some("No se puede cerrar un proceso crítico")
+    } else if pid == std::process::id() {
+        Some("No se puede cerrar el propio agente")
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
+    }
+    if platform::kill_process(pid).await {
+        Json(json!({ "ok": true, "pid": pid })).into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "No se pudo cerrar el proceso" })),
+        )
+            .into_response()
+    }
+}
+
+async fn power_action(Path(action): Path<String>, State(_s): State<AppState>) -> Response {
+    let ok = match action.as_str() {
+        "lock" => platform::lock_workstation().await,
+        "sleep" => platform::sleep_pc().await,
+        "display-off" | "display_off" => platform::display_off().await,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Acción de energía desconocida" })),
+            )
+                .into_response();
+        }
+    };
+    Json(json!({ "ok": ok, "action": action })).into_response()
+}
+
+async fn work_launch(State(_s): State<AppState>, Json(value): Json<Value>) -> Response {
+    let tool = value
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(tool.as_str(), "opencode" | "claude" | "codex") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Herramienta no permitida" })),
+        )
+            .into_response();
+    }
+    let requested = value.get("directory").and_then(Value::as_str).unwrap_or("");
+    let directory = if requested.trim().is_empty() {
+        std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default()
+    } else {
+        requested.to_string()
+    };
+    if directory.is_empty() || !std::path::Path::new(&directory).is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Directorio no válido" })),
+        )
+            .into_response();
+    }
+    if platform::launch_terminal(&directory, &tool).await {
+        Json(json!({ "ok": true, "tool": tool, "directory": directory })).into_response()
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": "No se pudo abrir la terminal" })),
+        )
+            .into_response()
+    }
+}
+
 async fn get_apps() -> Json<Value> {
     let mut apps: Vec<Value> = Vec::new();
     #[cfg(target_os = "windows")]
@@ -1062,6 +1274,12 @@ fn api_routes() -> Router<AppState> {
         .route("/volume", get(get_volume).put(put_volume))
         .route("/procs", get(get_procs))
         .route("/procs/:pid", axum::routing::delete(kill_proc))
+        .route("/profiles", get(get_profiles))
+        .route("/profiles/apply", post(apply_profile))
+        .route("/processes", get(get_processes))
+        .route("/processes/kill", post(kill_process))
+        .route("/power/:action", post(power_action))
+        .route("/work/launch", post(work_launch))
         .route("/apps", get(get_apps))
         .route("/run/:id", post(run_shortcut))
         .route("/controls/command/:kind", post(control_command))
